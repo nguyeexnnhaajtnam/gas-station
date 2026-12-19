@@ -1,0 +1,310 @@
+# Firmware SEENGATE (MASTER)
+
+| Thư mục | Nội dung |
+|---|---|
+| `seengate/` | Firmware MASTER (ATmega2560 + W5500 + SD + RTC). Chỉ nạp cho MASTER, không nạp cho chip trụ. |
+| `pump_sim/` | Chip-trụ giả (Arduino + MAX485) để test trên bàn. |
+| `sdcard-sample/` | File mẫu chép vào thẻ SD. |
+
+Bối cảnh và các quyết định: `CLAUDE.md` (§4 giao thức, §7b, §10).
+
+## Module
+
+| File | Việc |
+|---|---|
+| `board.h` | Chân phần cứng (số Arduino), chọn board và bus RS485 |
+| `config.*` | Đọc cấu hình từ thẻ SD |
+| `rs485_pump.*` | Driver khung `<addr lệnh>`: **mọi chi tiết byte nằm trong khối PROTOCOL** |
+| `poller.*` | Quét các trụ, phát hiện giao dịch hoàn tất, sinh txid |
+| `txqueue.*` | Hàng đợi trên SD (`/Q/NNNNNNNN.TXT`), bộ đếm seq (`/SEQ/PxxA/B.TXT`) |
+| `uploader.*` | Gửi `POST /api/v1/ingest/transaction` qua W5500 |
+| `rtc_clock.*` | DS1307 (I2C), dùng cho `finishedAt` và khởi tạo seq |
+
+## Thẻ SD
+
+```
+/HETHONG/DEVICE.TXT     stationCode|apiKey        BẮT BUỘC (vd ST01|sg_xxx...)
+/HETHONG/SOCOT.TXT      số trụ                    BẮT BUỘC
+/HETHONG/MAXSLAVE.TXT   trần số trụ (16)          tùy chọn
+/HETHONG/SERVER.TXT     host|port                 tùy chọn, mặc định trong config.h
+/HETHONG/NET.TXT        ip|gateway|dns|subnet     không có = DHCP (chỉ dev). PRODUCTION: BẮT BUỘC IP tĩnh
+/HETHONG/THONGTIN/SLAVExx.TXT  stt|tên NL|...     tùy chọn, lấy tên nhiên liệu
+```
+Firmware tự tạo `/Q/` (hàng đợi chính), `/BAD/` (giao dịch bị từ chối nhiều lần, xem bên dưới) và `/SEQ/` (bộ đếm).
+
+Lấy `apiKey`: gọi `POST /api/v1/devices` với `{"stationCode":"ST01"}` (cần Bearer token đăng nhập).
+Response có trường `deviceTxtFormat`: chép nguyên dòng đó vào `DEVICE.TXT`. Key chỉ hiện **một lần**.
+Gọi lại endpoint này sẽ đổi key mới, khi đó phải sửa lại thẻ SD.
+
+`stationCode` chỉ gồm `A-Z a-z 0-9 _`, tối đa 16 ký tự, **không có `-`** vì `-` dùng để phân cách txid.
+
+### IP tĩnh cho production (CLAUDE.md §12.3)
+
+DHCP của thư viện Ethernet **chặn** vòng quét trụ khi chờ, tới 6 s lúc boot và 2,5 s mỗi lần thử lại.
+Mất mạng thì vòng quét sẽ đứng theo nhịp thử lại: 30 s, giãn dần tới 5 phút.
+→ Ở trạm thật luôn dùng IP tĩnh. Làm **một lần** lúc lắp:
+1. Để thẻ SD không có `NET.TXT`, khởi động, mở Serial 115200. Firmware in:
+   ```
+   mang: 192.168.1.57 (DHCP) -> ...
+   mang: gateway 192.168.1.1  dns 192.168.1.1  subnet 255.255.255.0
+   mang: DHCP chi dung luc lap dat. Mau NET.TXT (doi ip ra ngoai vung DHCP): 192.168.1.57|192.168.1.1|192.168.1.1|255.255.255.0
+   ```
+2. Chép dòng mẫu vào `/HETHONG/NET.TXT`, **đổi ip** sang một địa chỉ nằm ngoài vùng DHCP của router và chưa có máy nào dùng.
+   Vd router cấp .100–.200 thì chọn .50.
+3. Khởi động lại, Serial phải in `(tinh)`.
+
+## Build
+
+Cách nhanh trong repo này: arduino-cli 1.6.0 + core AVR 1.8.8 + Ethernet 2.0.2 + SD 1.3.0 đã cài sẵn trong `.tools/arduino-cli`.
+```
+./firmware/build.sh dev | seengate | sim        # file hex nằm trong .tmp/build-<tên>/
+```
+Lần build cuối (2026-12-04, v0.2.0): flash 46 KB/248 KB, RAM toàn cục 3552/8192 byte, không có cảnh báo trong code của mình.
+
+Build thủ công. Thư viện: `Ethernet` (≥2.0, tự nhận W5500), `SD`, `SPI`, `Wire`. Tất cả đều có sẵn trong Arduino IDE.
+
+**Dev: Arduino Mega 2560 thường (16 MHz) + shield/module W5500** (ETH CS = D10, SD CS = D4)
+```
+arduino-cli core install arduino:avr
+arduino-cli lib install Ethernet SD
+arduino-cli compile -b arduino:avr:mega:cpu=atmega2560 firmware/seengate
+```
+
+**Board SEENGATE thật (14.7456 MHz)** (ETH CS = D53, SD CS = D49)
+```
+arduino-cli compile -b arduino:avr:mega:cpu=atmega2560 \
+  --build-property build.f_cpu=14745600L \
+  --build-property "compiler.cpp.extra_flags=-DBOARD_SEENGATE=1" \
+  --build-property "compiler.c.extra_flags=-DBOARD_SEENGATE=1" \
+  --output-dir build/seengate firmware/seengate
+```
+Nếu `BOARD_SEENGATE=1` mà F_CPU khác 14745600, việc build sẽ báo lỗi ngay (`#error`).
+Bus trụ mặc định là **Serial1 (UART1)**: mọi trụ nằm trên một bus, theo sơ đồ Mach_Master và chú kỹ thuật đã xác nhận.
+Hai thứ còn [cần confirm] ở lần nạp thử đầu tiên, chỉnh bằng extra_flags, không phải sửa code:
+- `-DPIN_RS485_DE=<số Arduino>`: chân DE/RE của bus trụ. Mặc định **D38 = PD7** (pad 50, net Enable_1 → Q4 → U13, chốt từ netlist).
+  - Nếu bench cho thấy chân thật là PD6 (không có số Arduino trên Mega): `-DPUMP_DE_PORTD_BIT=6`, firmware lái thẳng PORTD.
+- `-DPUMP_DE_TX_LEVEL=LOW`: dùng nếu DE bị đảo qua opto TLP521 (Q4).
+  - Dấu hiệu DE sai: MASTER không đẩy được khung ra bus, hoặc chiếm bus lúc rảnh làm trụ không trả lời được.
+  - Dòng log đầu tiên khi boot in `bus=Serial1 DE=D38 phat=HIGH` để đối chiếu (hoặc `DE=PD6` khi dùng PORTD).
+
+`-DPUMP_BUS=2|3` chỉ để thử trên board khác. Trên SEENGATE, UART2 để trống và UART3 là bus RS485 #2, không nối trụ.
+
+## Nạp vào SEENGATE (USBasp qua P8)
+
+```
+avrdude -c usbasp -p m2560 -U flash:w:build/seengate/seengate.ino.hex:i
+```
+- Chip đang khóa (lock 0xFC). avrdude sẽ chip-erase trước khi ghi, nên lock bị xóa và **firmware cũ mất vĩnh viễn**.
+  Chỉ nạp khi đã chấp nhận điều này. **Không nạp vào con bàn thử đang chạy.**
+- hfuse 0xD8 bật BOOTRST (reset nhảy vào vùng bootloader). Nạp bằng USBasp thì vùng này trống,
+  chip sẽ chạy trượt qua rồi vòng về địa chỉ 0, nên vẫn chạy được, chỉ trễ vài ms. Muốn gọn thì đặt hfuse = 0xD9 (tắt BOOTRST).
+  Đừng đổi fuse khi chưa chắc chắn.
+
+## Test trên bàn
+
+1. Mega dev + W5500 + thẻ SD (chép `sdcard-sample/` ra thư mục gốc thẻ rồi sửa DEVICE.TXT và SERVER.TXT).
+2. Một Arduino khác nạp `pump_sim`, nối bus qua 2 module MAX485 (A-A, B-B, GND chung).
+   Bus của Mega dev giống SEENGATE: Serial1 (RX1 D19, TX1 D18), DE/RE D38.
+3. Chạy backend local (profile `dev`). SERVER.TXT trỏ vào IP LAN của máy chạy backend, cổng 8080
+   (mở cổng 8080 trên Windows Firewall cho mạng LAN).
+4. Serial Monitor 115200 trên Mega: gõ `T 2026-12-04 20:30:00` để đặt giờ RTC, `S` để xem trạng thái,
+   `R` để gửi lại `/BAD` ngay.
+   Nếu không có module RTC thì `finishedAt` = null và backend dùng `receivedAt`.
+5. Đối chiếu dòng `SALE` của pump_sim với `GET /api/v1/devices/ST99/transactions`.
+6. Rút dây mạng, để pump_sim bán vài giao dịch, cắm lại: các giao dịch phải được gửi bù đủ, không trùng.
+7. Đối soát: trong `pump_sim.ino` đặt `SIM_MISS_EVERY 3` rồi nạp lại. Cứ 3 lần bơm sẽ có 1 lần bơm "ẩn" 2 L mà MASTER không thấy.
+   Trong vòng 15 phút, Serial phải in `!!! tru xx: MISSING ... lech ~2000 mL`.
+   Sau đó `GET /api/v1/devices/{code}/reconciliation` phải có biên bản `MISSING`, và `GET /api/v1/devices` phải có cảnh báo `RECON_MISSING:n`.
+   Thử mất điện: rút nguồn MASTER (giữ pump_sim chạy) vài phút rồi cắm lại -> biên bản `DOWNTIME_GAP` (hoặc `OK` nếu
+   giao dịch đang hiển thị trên trụ đã bao hết lượng bơm lúc tắt).
+   Muốn thử nhanh thì hạ `RECON_INTERVAL_MS` trong `poller.h` (ví dụ 60000).
+8. Số chưa chốt: trong `pump_sim.ino` đặt `SIM_UNSETTLED_READS 1` (hoặc 2) rồi nạp lại.
+   Ngay sau "xong", trụ giả trả số hụt 20đ (kiểu 19980 thay vì 20000).
+   Giao dịch gửi lên backend phải là số **đúng** (dòng `SALE` của pump_sim), không bao giờ là số hụt.
+
+## Mã lỗi LED khi khởi động (nháy lặp lại)
+
+| Số nháy | Lỗi |
+|---|---|
+| 2 | Không đọc được thẻ SD |
+| 3 | DEVICE.TXT hoặc SOCOT.TXT sai/thiếu |
+| 4 | Không tạo được `/Q` hoặc `/SEQ` trên SD |
+
+Khi đang chạy:
+
+| LED | Ý nghĩa |
+|---|---|
+| Nháy chậm (1s) | Bình thường |
+| Nháy nhanh (200ms) | Mất mạng hoặc còn giao dịch chưa gửi |
+| **3 chớp nhanh mỗi 2 giây** | **Có giao dịch trong `/BAD`**, cần xem log hoặc cảnh báo trên server |
+
+Trên SEENGATE chưa biết LED nằm ở chân nào nên phần LED đang tắt (`PIN_STATUS_LED -1`).
+Cảnh báo vẫn đi qua heartbeat và log Serial.
+
+## Giao dịch không bao giờ mất âm thầm
+
+Đường đi của một giao dịch: **ghi `/Q` → POST → 2xx thì xoá**. Backend trả 2xx nghĩa là dữ liệu đã an toàn ở server:
+hoặc đã lưu (có thể đã được chuẩn hoá), hoặc đã cách ly nguyên byte trong `device_ingest_quarantine`.
+Backend không bao giờ trả 400 cho thiết bị đã xác thực.
+
+Nếu vẫn bị 4xx (ví dụ relay HTTP cấu hình sai):
+1. Thử lại 3 lần, có backoff.
+2. Sau đó chuyển sang `/BAD/`. Ghi bản ở `/BAD` xong mới xoá bản ở `/Q`, và **không bao giờ xoá** khỏi `/BAD` khi chưa gửi được.
+3. `/BAD` được thử lại mỗi 15 phút, mỗi lần một giao dịch, xoay vòng để không kẹt một món. Khi gửi thành công thì xả tiếp ngay.
+   Lệnh Serial `R` để thử lại ngay.
+4. Báo động:
+   - Heartbeat mỗi 5 phút gửi `queued`/`bad` về `/api/v1/ingest/heartbeat`.
+   - Server hiện cảnh báo `DEVICE_BADQ:n` trong `GET /api/v1/devices` và ghi log WARN `event=device.alert` mỗi 15 phút.
+   - LED nháy kiểu riêng.
+   - Dòng `!!! CANH BAO` trên Serial mỗi phút.
+
+Server còn cảnh báo `SERVER_QUARANTINE` (payload bị cách ly, xem `GET /api/v1/devices/{code}/quarantine`),
+`OFFLINE` (im lặng quá 15 phút), `BACKLOG` (hơn 100 giao dịch chờ) và `NEVER_SEEN`.
+
+## Đối soát đồng hồ tổng (lớp 4)
+
+Đây là lưới an toàn cho các giao dịch bị lỡ: 2 lần bơm sát nhau lọt giữa 2 lần poll, hoặc trụ bơm trong lúc MASTER mất điện.
+Firmware không bao giờ im lặng khi số liệu không khớp.
+
+**Cửa sổ**
+
+Mỗi trụ có một cửa sổ đối soát:
+
+- **Mở:** lúc trụ rảnh, MASTER đọc đồng hồ tổng (lệnh 6) làm mốc.
+- **Trong cửa sổ:** cộng dồn số lít mọi giao dịch chốt được.
+- **Đóng:** sau `RECON_INTERVAL_MS` (15 phút), lại lúc trụ rảnh, đọc đồng hồ tổng lần nữa rồi so sánh.
+
+**Kết quả so sánh — giữ DẤU**
+
+| Kết quả | Nghĩa |
+|---|---|
+| `MISSING` | Đồng hồ chạy nhiều hơn số lít đã ghi: **thiếu giao dịch, nghi mất tiền**. Gấp nhất. |
+| `DOWNTIME_GAP` | Giống `MISSING`, nhưng cửa sổ vắt qua lúc MASTER tắt. |
+| `EXCESS` | Ghi nhiều hơn đồng hồ (đếm dư). |
+| `RESET` | Đồng hồ tụt. Có thể lệnh 6 thực ra là tổng ca. Hiện chỉ là cách xử lý tạm, xem CLAUDE.md §7b mục 5. |
+| `OK` | Khớp trong dung sai `RECON_TOL_*` (`fw_logic.h`). Cứ 4 cửa sổ khớp vẫn gửi 1 biên bản `OK` làm mốc dương. |
+
+**Bền qua reboot và mất điện**
+
+- Cửa sổ (mốc, Σ lít, số giao dịch, `windowIndex`) nằm chung bản ghi `/SEQ/PxxA|B.TXT` với seq.
+- Bản ghi được ghi lại mỗi lần chốt giao dịch và mỗi lần đóng cửa sổ. Ghi luân phiên A/B theo `gen`, nên mất điện giữa lúc ghi vẫn còn bản trước.
+- Boot lên mà cửa sổ còn mở thì đóng ngay ở lần rảnh đầu tiên. Lít chạy qua đồng hồ lúc MASTER tắt, nếu không có giao dịch tương ứng, sẽ ra `DOWNTIME_GAP`.
+- Lần đầu đời (chưa có bản ghi, hoặc thẻ cũ định dạng 0.2/0.3) chỉ lấy mốc, không báo lệch giả.
+
+**Khoá idempotent:** `reconId = <station>-<trụ>-W<windowIndex>`.
+
+- `windowIndex` tăng dần và bền qua reboot. Thẻ mới thì khởi tạo theo giây RTC, giống seq.
+- Hai lần lệch y hệt số liệu vẫn là 2 biên bản khác nhau.
+
+**Trụ bận liên tục:** quá hạn thêm `RECON_MAX_EXTENSION_MS` (15 phút) mà trụ chưa rảnh thì **đóng cưỡng bức**.
+
+- Thời điểm đóng: ngay sau một lần đọc giao dịch thành công khi trụ đang bơm.
+- Lượng đang bơm bị trừ khỏi mốc và tính cho cửa sổ sau.
+- Dung sai nới thêm `RECON_TOL_FORCED_ML` cho cả cửa sổ đóng cưỡng bức và cửa sổ mở theo.
+- Biên bản gắn cờ `"forced":true`.
+
+**Đường đi của biên bản:** ghi `/R` trên SD trước, rồi `POST /api/v1/ingest/reconciliation`.
+
+- Ghi lỗi thì giữ nguyên cửa sổ, lần sau báo độ lệch cộng dồn.
+- Server phân loại thành các cảnh báo:
+  - `RECON_MISSING:n`: gấp.
+  - `RECON_EXCESS:n`
+  - `RECON_REVIEW:n`: reset, hoặc trạng thái lạ.
+  - `RECON_QUARANTINE:n`: biên bản hỏng JSON.
+- Xem biên bản: `GET /api/v1/devices/{code}/reconciliation`.
+- Đánh dấu đã xử lý: `POST /api/v1/devices/{code}/reconciliation/{id}/resolve {"note":"..."}`. Payload bị cách ly có endpoint tương tự `/quarantine/{id}/resolve`.
+
+**Chưa làm**
+
+- Lệnh 7 (số đếm) đang tắt (`PUMP_HAS_COUNTER 0`). Khi bật, số đếm tăng nhiều hơn số giao dịch đã chốt cũng tính là `MISSING`.
+- Lớp 2–3 (tính ngược lần bị lỡ) chờ số liệu capture.
+- Tắt hẳn đối soát: `EXTRA="-DPUMP_HAS_TOTALIZER=0"`.
+
+## Logic chốt giao dịch / chống trùng
+
+- Chỉ chốt khi trụ **chuyển** sang trạng thái xong (`TXN_STATUS_DONE`) và tiền > 0.
+- **Đọc-kép xác nhận (§12.2, 0.5.0).** Lần đọc "xong" đầu tiên chưa được chốt.
+  - MASTER đọc lại trụ đó **ngay**, không đợi vòng sau.
+  - Chỉ chốt khi `READ_CONFIRM_COUNT` (2) lần đọc liên tiếp giống hệt nhau (tiền, lít, giờ). Chốt bằng số của lần đọc cuối.
+  - Đây là cách chữa 19980/20000 (đọc phải số chưa chốt); quét nhanh hơn không chữa được.
+  - Đọc `READ_CONFIRM_MAX_TRIES` (5) lần mà số vẫn nhảy, hoặc trụ không trả lời: **không chốt**, trả trạng thái cũ.
+    Vòng quét sau thử lại từ đầu. Giao dịch không mất vì trụ vẫn hiển thị nó.
+  - Đang xác nhận mà trụ đã bơm lần mới: chốt số đã thấy (dù chưa xác nhận) còn hơn mất cả giao dịch.
+    Serial in `chot khong kip xac nhan`, heartbeat đếm vào `unsettled`.
+  - Đồng hồ tổng (lệnh 6) cũng đọc-kép như vậy trước khi đóng cửa sổ đối soát.
+    Ngoại lệ là đóng cưỡng bức lúc trụ đang bơm: đồng hồ đang chạy nên không thể khớp, phần đó đã có bù lượng đang bơm và dung sai nới.
+  - Sau "xong" bao lâu số mới đứng là [cần confirm ở capture]; chỉnh 2 hằng số trên trong `fw_logic.h`.
+    `READ_CONFIRM_COUNT 1` = tắt, quay về hành vi 0.4.0.
+- Lần đọc đầu sau khi khởi động: chốt nếu thấy giao dịch đã xong mà fingerprint (tiền+lít+giờ)
+  khác giao dịch đã chốt cuối cùng. Trường hợp này là trụ bơm xong đúng lúc MASTER đang khởi động lại.
+  Ở lần cài đặt đầu tiên, giao dịch cuối đang hiển thị trên trụ sẽ được gửi một lần.
+- `deviceTxId = <stationCode>-<trụ 2 số>-<seq>`. seq tăng 1 mỗi giao dịch.
+  Khi chưa có bộ đếm (thẻ mới hoặc thẻ bị format), seq khởi tạo bằng **số giây tính từ năm 2000 theo RTC**,
+  nên luôn lớn hơn mọi seq cũ và không trùng txid đã gửi.
+- Thứ tự ghi: hàng đợi SD trước, sau đó mới lưu seq. Nếu mất điện giữa hai bước, lần sau sẽ chốt lại đúng txid đó
+  và backend tự bỏ trùng.
+
+## Còn chờ capture RS485 thật (CLAUDE.md §10H)
+
+Mọi giá trị dưới đây là giả thuyết, nằm trong khối PROTOCOL của `pump_protocol.h` (và bản sao trong `pump_sim.ino`):
+- baud, độ rộng địa chỉ (bus đã chốt là Serial1; chân DE và mức DE chốt ở flash-test);
+- offset các trường, ý nghĩa `dauCham`, giá trị và độ dài `trangThai`;
+- lệnh 6 (đồng hồ tổng: tích luỹ hay theo ca, độ phân giải `TOTAL_DECIMALS`);
+- lệnh 7 (số đếm hay tiền);
+- dung sai đối soát.
+
+## Kiểm tra gói tin với backend (không cần phần cứng)
+
+`firmware/tools/replay_ingest.sh` gửi **đúng từng byte** firmware gửi: cùng format string với `poller.cpp`,
+`uploader.cpp` và `seengate.ino`, header và body là 2 lần write trên cùng một TCP socket, chỉ đọc dòng trạng thái.
+**Sửa format JSON/header trong firmware thì phải sửa cả script này.**
+```
+bash firmware/tools/replay_ingest.sh localhost 8080 <apiKey> ST99 1 123 'RON 95-III' 21500 5.581 120000 2026-12-04T20:30:00+07:00
+RAW_BODY='{hong' bash firmware/tools/replay_ingest.sh localhost 8080 <apiKey> ST99      # mô phỏng file SD hỏng
+HEARTBEAT=1 BAD=2 bash firmware/tools/replay_ingest.sh localhost 8080 <apiKey> ST99     # heartbeat
+RECON=1 bash firmware/tools/replay_ingest.sh localhost 8080 <apiKey> ST99 1 7 MISSING 12345678 12347081 14030 12031 1999 2   # biên bản đối soát: thiếu 2 L
+```
+Kết quả 2026-12-04, firmware 0.2.0 với backend V3:
+
+| Trường hợp | Kết quả |
+|---|---|
+| Thường | 200, lưu |
+| Gửi trùng | 200, không thêm bản ghi |
+| Tên nhiên liệu ANSI | 200, sửa ký tự lỗi và ghi chú |
+| Lít 4 số lẻ | 200, làm tròn 3 số lẻ và ghi chú |
+| JSON hỏng, body rỗng | 200, cách ly trên server |
+| Heartbeat `bad=2` | Cảnh báo `DEVICE_BADQ:2` |
+| Sai key | 401 |
+
+## Unit test logic (trên máy tính, không cần phần cứng)
+
+Phần logic thuần đã tách khỏi Serial/SD/Ethernet/RTC. Firmware và test dùng **cùng một mã nguồn**, không có bản sao:
+
+| File | Nội dung |
+|---|---|
+| `pump_protocol.*` | Khối PROTOCOL, `FrameReader` (gom khung `<...>`), `parseTxn`/`parsePrice`/`formatScaled` |
+| `fw_logic.*` | Chốt giao dịch (`evaluateReading`), seq, txid, chuẩn hoá, JSON, header HTTP, phân loại mã HTTP |
+| `clock_time.*` | Tính toán giờ (`parse`, `secondsSince2000`, `formatIso`); phần I2C nằm ở `rtc_clock.*` |
+
+```
+bash firmware/test/run_tests.sh                     # g++/clang++ (ASan+UBSan); Windows không có g++ -> MSVC (ASan)
+SYNTAX_ONLY_AVR=1 bash firmware/test/run_tests.sh   # chỉ kiểm cú pháp logic thuần bằng avr-g++, KHÔNG chạy test
+```
+Runner build và chạy 3 chương trình: `test_logic`, `test_integration` (cấu hình mặc định), `test_integration_counter`
+(`PUMP_HAS_COUNTER=1`). In `TAT CA XANH` / `CO TEST DO`, exit code ≠ 0 nếu có test đỏ.
+
+### Test tích hợp state machine (`test/test_integration.cpp` + `test/host/`)
+
+- Chạy **code thật** của `poller`, `uploader`, `rs485_pump`, `txqueue`, `config`, `rtc_clock`, `log` trên phần cứng giả.
+  `seengate.ino` không được biên dịch; `boot()` trong test dựng lại `setup()`.
+- `test/host/` chứa Arduino core giả, chỉ những gì code gọi, build với `-DHOST_TEST` và đặt trước trên include path:
+  - `millis()` là đồng hồ do test tua.
+  - Bus RS485 nối vào trụ giả. Trụ giả có mô hình (bơm, đồng hồ tổng, số đếm) và có thể nạp sẵn phản hồi theo từng lệnh.
+  - SD là thư mục tạm, txqueue ghi/đọc thật. Có thể giả lập ghi lỗi theo tiền tố đường dẫn.
+  - DS1307 giả nói đúng thanh ghi BCD.
+  - Backend HTTP giả, idempotent theo `deviceTxId` như backend thật. Có thể cho sập mạng (connect chặn đúng timeout rồi lỗi) hoặc mất phản hồi.
+- Mỗi test chạy một tiến trình riêng. `SEENGATE_IT_VERBOSE=1` in log Serial của firmware.
+  Muốn chạy 1 test: `.tmp/firmware-test/test_integration <tên>`.
+- Không phủ (để test trên phần cứng): int 16-bit của AVR, timing/điện RS485, quirk W5500/SD/FAT, watchdog/RAM,
+  và giao thức trụ thật (trụ giả nói đúng giả thuyết trong `pump_protocol.h`).
+Giá trị kỳ vọng (giây tính từ năm 2000, giá suy ra) được tính độc lập bằng Python, không lấy từ chính code đang test.

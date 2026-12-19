@@ -18,7 +18,7 @@ public class SeenProPumpCodeHistoryMapper {
     public PumpCodeHistory map(SeenProPumpCodeHistoryRow source){
         return new PumpCodeHistory(normalize(source.pumpCode()),normalize(source.dispenser()),normalize(source.fuelLabel()),
             decimal(source.unitPriceText()),decimal(source.litersText()),decimal(source.amountText()),dateTime(source.completedAtText()),
-            normalize(source.customerText()),invoiceStatus(source.invoiceStateText()),normalize(source.invoiceNumberText()));
+            normalize(source.customerText()),invoiceStatus(source.invoiceStateText()),normalize(source.invoiceNumberText()),HistorySource.SEENPRO);
     }
     private String normalize(String value){return value==null||value.isBlank()?null:value.trim().replaceAll("\\s+"," ");}
     private BigDecimal decimal(String value){

@@ -1,6 +1,6 @@
 export interface PageResult<T>{items:T[];page:number;size:number;totalItems:number;hasNext:boolean}
 export interface SpringPage<T>{content:T[];number:number;size:number;totalElements:number;totalPages:number;first:boolean;last:boolean;empty:boolean}
-export interface PumpCodeHistory {pumpCode:string;dispenser:string;fuelType:string;unitPrice:number;volume:number;amount:number;finishedAt:string;customer?:string;invoiceStatus:string;invoiceNumber?:string}
+export interface PumpCodeHistory {pumpCode:string;dispenser:string;fuelType:string;unitPrice:number;volume:number;amount:number;finishedAt:string;customer?:string;invoiceStatus:string;invoiceNumber?:string;source?:'SEENPRO'|'DEVICE'}
 export interface PumpCodeHistorySearchRequest {from?:string;to?:string;pumpId?:string;fuelType?:string;customer?:string;amountFilter?:string;volumeFilter?:string;status?:string;sort?:string;page:number;size:number}
 export interface PumpColumn {id:string;name:string;fuelType:string;deviceAddress?:string;displayName?:string;serialNumber?:string;connectionStatus:'ONLINE'|'OFFLINE'|'UNKNOWN';totalizer:number|null}
 export interface FuelPrice {id:string;fuelName:string;unitPrice:number|null;effectiveAt:string|null;updateStatus:'UPDATED'|'SCHEDULED'|'UNKNOWN'}

@@ -1,0 +1,1 @@
+tên cửa hàng (dài tối đa 25 ký tự) | địa chỉ | điện thoại | fax | mã số thuế |

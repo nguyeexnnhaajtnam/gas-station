@@ -20,5 +20,9 @@ public class SeenProStationReferenceRegistry {
         return Optional.ofNullable(references.get(stationId));
     }
 
+    public Optional<Reference> findByAccount(String account) {
+        return references.values().stream().filter(r -> r.legacyAccount().equalsIgnoreCase(account)).findFirst();
+    }
+
     public record Reference(Station station, String legacyAccount) {}
 }

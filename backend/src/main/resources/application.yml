@@ -27,6 +27,14 @@ app:
     connect-timeout: 5s
     read-timeout: 15s
     realtime-poll-interval: 5s
+  alerts:
+    telegram:
+      # Cảnh báo thiết bị qua Telegram, gửi từ BACKEND (không bao giờ từ SEENGATE). Tắt mặc định.
+      enabled: ${ALERTS_TELEGRAM_ENABLED:false}
+      bot-token: ${TELEGRAM_BOT_TOKEN:}
+      chat-id: ${TELEGRAM_CHAT_ID:}
+      remind-interval: ${ALERTS_TELEGRAM_REMIND:PT6H}
+      types: ${ALERTS_TELEGRAM_TYPES:OFFLINE,BACKLOG,DEVICE_BADQ,LAST_HTTP,RECON_MISSING,RECON_EXCESS,RECON_REVIEW,RECON_QUARANTINE,SERVER_QUARANTINE}
 springdoc.swagger-ui.path: /swagger-ui.html
 management.endpoints.web.exposure.include: health,info
 logging.pattern.level: "%5p [requestId:%X{requestId:-none}]"

@@ -43,3 +43,32 @@ SeenPro adapter phải bootstrap từ `online.php` và JavaScript cùng trang đ
 Hiện repo chưa có fixture `online.php`/JavaScript hay capture request polling. Bootstrap parser vì vậy fail-fast và báo chính xác identifier thiếu. `SeenProOnlineClient` nhận `PumpDescriptor` nhưng chưa phát request tới `gettienhome.php`, `getlithome.php`, `getgiahome.php`, `gettotal.php`, `getconnectstate.php`, `getpumpstate.php` cho đến khi xác nhận HTTP method, parameter mapping và response correlation key. Dashboard nhận partial state thay vì dữ liệu suy đoán.
 
 Đường đi mục tiêu là gateway → MQTT broker → `MqttPumpRealtimeProvider` → `OnlineAggregator` → Dashboard. Việc thay SeenPro bằng MQTT không thay Dashboard service, REST contract hoặc Angular component.
+
+## Hướng đi: snapshot lịch sử SeenPro cho trạm đã chuyển sang SEENGATE (chưa làm, tối ưu, không gấp)
+
+**Bối cảnh.** Trạm đã chuyển sang firmware SEENGATE mới (*migrated*) không còn đẩy giao dịch lên SeenPro.
+Từ mốc chuyển (*cutover*), lịch sử SeenPro của trạm đó đóng băng: chỉ còn là dữ liệu cũ, không còn giao dịch mới.
+
+**Hiện tại.** Mỗi lần mở màn hình lịch sử mã bơm, `PumpCodeHistoryService` đọc SeenPro trực tiếp. Trang thứ p cần p+1
+lần gọi SeenPro, rồi mới ghép với `device_transaction`. Cách này chậm dần khi lật sâu, phụ thuộc SeenPro còn chạy
+và phiên đăng nhập còn hạn, và phải tự sắp lại vì chưa xác nhận SeenPro hiểu tham số sắp xếp.
+
+**Hướng.** Với trạm đã migrated, chụp (*snapshot*) lịch sử SeenPro **một lần** vào DB, sau đó đọc từ DB:
+1. Bảng `station_migration(station_ref, cutover_at, snapshot_started_at, snapshot_completed_at, row_count, amount_total)`
+   đánh dấu trạm đã chuyển và trạng thái snapshot.
+2. Job snapshot cào toàn bộ lịch sử SeenPro của trạm theo từng khoảng ngày, tới `cutover_at`. Dữ liệu đi qua
+   raw bất biến, rồi normalizer, rồi validation, đúng nguyên tắc migration trong tài liệu này. Kết quả ghi vào
+   `legacy_pump_code_history` (cùng các trường với `PumpCodeHistory`, cộng `station_ref`, `imported_at`, `raw_payload`).
+3. Trước khi bật đọc DB, đối chiếu tổng tiền và số giao dịch theo ngày với báo cáo doanh thu SeenPro.
+   Chỉ đặt `snapshot_completed_at` khi khớp.
+4. `PumpCodeHistoryService`: trạm có `snapshot_completed_at` thì đọc lịch sử cũ từ `legacy_pump_code_history`
+   thay vì SeenPro. Cả hai nguồn khi đó đều nằm trong Postgres, nên ghép bằng một câu
+   `UNION ALL ... ORDER BY ... LIMIT/OFFSET`, không cần cửa sổ p+1 trang hay sắp lại.
+   Trạm chưa migrated thì giữ nguyên cách đọc SeenPro trực tiếp như hiện nay.
+
+**Cần lưu ý khi làm.**
+- **Hoá đơn có thể đổi sau cutover**: giao dịch cũ vẫn có thể được xuất hoá đơn trên SeenPro sau đó.
+  Phải hoặc snapshot lại cột hoá đơn định kỳ, hoặc tiếp tục đọc live riêng phần hoá đơn.
+- **Trùng quanh mốc cutover**: giao dịch sát mốc có thể nằm ở cả SeenPro lẫn `device_transaction`.
+  Chống trùng theo (vòi bơm, số tiền, số lít, thời điểm kết thúc lệch không quá 2 phút).
+- Snapshot phải chạy lại được (idempotent theo khoá tự nhiên của dòng SeenPro), và có thể dừng rồi chạy tiếp được.

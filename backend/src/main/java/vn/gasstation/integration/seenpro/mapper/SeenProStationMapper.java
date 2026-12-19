@@ -11,9 +11,13 @@ import java.util.UUID;
 public class SeenProStationMapper {
     public Station map(SeenProStationModel source, String companyId) {
         String account = clean(source.account());
-        String id = account == null ? null : UUID.nameUUIDFromBytes(
-            ("seenpro-station:" + account).getBytes(StandardCharsets.UTF_8)).toString();
+        String id = account == null ? null : stationId(account);
         return new Station(id, companyId, account, clean(source.name()), clean(source.phone()), clean(source.email()));
+    }
+
+    /** Station.id tất định từ tài khoản trạm SeenPro — cùng tài khoản luôn ra cùng UUID. */
+    public static String stationId(String account) {
+        return UUID.nameUUIDFromBytes(("seenpro-station:" + account).getBytes(StandardCharsets.UTF_8)).toString();
     }
 
     private static String clean(String value) {

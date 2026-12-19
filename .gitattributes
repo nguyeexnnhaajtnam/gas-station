@@ -1,0 +1,3 @@
+# Script shell luôn LF (bash trên Linux/CI gãy với CRLF: $'\r': command not found), kể cả khi commit từ Windows
+# với core.autocrlf=true.
+*.sh text eol=lf

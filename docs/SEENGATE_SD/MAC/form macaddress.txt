@@ -1,0 +1,21 @@
+AA:AA:AA:AA:AA:AA
+
+- Viết in hoa, số hoặc chữ tùy ý
+- Đúng 17 ký tự. Bao gồm 6 cặp số hoặc chữ, ngăn cách bởi dấu hai chấm (:)
+
+*Ví dụ mẫu:
++ Địa chỉ khách hàng ở: Số 1 Phố Thanh Lâm, quận Bắc Từ Liêm, Hà Nội
++ Cửa hàng này lắp 4 cột
++ Người cài đặt cho cửa hàng là: Nguyễn Thế Anh, cty SEEN
++ Khách đặt hàng: Nguyễn Văn A
+
+ Mẫu => 
+	- MAC Master: {Cty SEEN} : {Người cài đặt} : {Khách đặt hàng} : {Thành phố/Tỉnh} : {Quận/Huyện} : {Phường/Xã}
+	- MAC Slave: {Khách đặt hàng} : {Thành phố/Tỉnh} : {Quận/Huyện} : {Phường/Xã} : {Tổng số lượng cột} : {Thứ tự cột}
+
+ =>
+	- MAC Master: SN:TA:NA:HN:TL:TL
+	- MAC Slave1: NA:HN:TL:TL:04:01
+	- MAC Slave2: NA:HN:TL:TL:04:02
+	- MAC Slave3: NA:HN:TL:TL:04:03
+	- MAC Slave4: NA:HN:TL:TL:04:04

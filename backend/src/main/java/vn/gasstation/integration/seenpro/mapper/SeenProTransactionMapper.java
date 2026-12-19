@@ -3,6 +3,7 @@ package vn.gasstation.integration.seenpro.mapper;
 import org.springframework.stereotype.Component;
 import vn.gasstation.integration.seenpro.model.SeenProTransactionModel;
 import vn.gasstation.pumpcode.domain.InvoiceStatus;
+import vn.gasstation.pumpcode.domain.HistorySource;
 import vn.gasstation.pumpcode.domain.PumpCodeHistory;
 import java.math.BigDecimal;
 import java.time.OffsetDateTime;
@@ -15,7 +16,7 @@ public class SeenProTransactionMapper {
         return new PumpCodeHistory(normalize(source.pumpCode()), normalize(source.dispenser()),
             normalize(source.fuelLabel()), decimal(source.unitPriceText()), decimal(source.litersText()),
             decimal(source.amountText()), dateTime(source.completedAtText()), normalize(source.customerText()),
-            invoiceState(source.invoiceStateText()), normalize(source.invoiceNumberText()));
+            invoiceState(source.invoiceStateText()), normalize(source.invoiceNumberText()), HistorySource.SEENPRO);
     }
     private String normalize(String value) { return value == null || value.isBlank() ? null : value.trim().replaceAll("\\s+", " "); }
     private BigDecimal decimal(String value) {

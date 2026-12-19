@@ -1,3 +1,27 @@
 :host {
   display: block;
 }
+
+// Nguồn của dòng lịch sử: SeenPro (cũ) mờ, Thiết bị (SEENGATE) nổi hơn để dễ phân biệt khi trộn hai nguồn.
+.source-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  margin-left: 6px;
+  padding: 0 5px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1;
+  vertical-align: middle;
+  white-space: nowrap;
+  color: var(--color-neutral-600);
+  background: var(--color-neutral-100);
+  border: 1px solid var(--color-neutral-300);
+
+  &.device {
+    color: var(--color-success-text);
+    background: var(--color-success-bg);
+    border-color: var(--color-success);
+  }
+}

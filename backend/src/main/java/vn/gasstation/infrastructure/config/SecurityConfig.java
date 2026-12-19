@@ -33,6 +33,8 @@ public class SecurityConfig {
                 .requestMatchers("/error", "/actuator/health", "/v3/api-docs/**", "/swagger-ui/**", "/swagger-ui.html").permitAll()
                 .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
                 .requestMatchers(HttpMethod.POST, "/api/v1/auth/login").permitAll()
+                // SEENGATE devices authenticate per request with X-Api-Key inside IngestService
+                .requestMatchers(HttpMethod.POST, "/api/v1/ingest/**").permitAll()
                 .anyRequest().authenticated())
             .addFilterBefore(new BearerTokenFilter(tokens), UsernamePasswordAuthenticationFilter.class)
             .exceptionHandling(e -> e.authenticationEntryPoint(new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED)))

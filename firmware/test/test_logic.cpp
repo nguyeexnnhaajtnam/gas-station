@@ -1,0 +1,783 @@
+// Unit test logic THUẦN của firmware SEENGATE, chạy trên máy tính (không cần Arduino):
+//   bash firmware/test/run_tests.sh
+// Biên dịch cùng các file nguồn thật của firmware (pump_protocol, fw_logic, clock_time) — không có bản sao logic.
+// Giá trị kỳ vọng (giây từ 2000, giá suy ra...) tính độc lập bằng Python, KHÔNG lấy từ chính code được test.
+#include <stdio.h>
+#include <string.h>
+
+#include "pump_protocol.h"
+#include "fw_logic.h"
+#include "clock_time.h"
+
+static int g_pass = 0, g_fail = 0;
+static const char* g_test = "";
+
+#define CHECK(cond) do { if (cond) g_pass++; else { g_fail++; \
+  printf("  FAIL [%s] %s:%d  %s\n", g_test, __FILE__, __LINE__, #cond); } } while (0)
+#define CHECK_EQ(a, b) do { auto _a = (a); auto _b = (b); if (_a == _b) g_pass++; else { g_fail++; \
+  printf("  FAIL [%s] %s:%d  %s == %s  (got %ld, want %ld)\n", g_test, __FILE__, __LINE__, #a, #b, \
+              (long)_a, (long)_b); } } while (0)
+#define CHECK_STR(a, b) do { const char* _a = (a); const char* _b = (b); if (strcmp(_a, _b) == 0) g_pass++; \
+  else { g_fail++; printf("  FAIL [%s] %s:%d\n      got  \"%s\"\n      want \"%s\"\n", g_test, __FILE__, \
+              __LINE__, _a, _b); } } while (0)
+#define TEST(name) static void name(); static struct name##_reg { name##_reg() { register_test(#name, name); } } name##_inst; static void name()
+
+typedef void (*TestFn)();
+static struct { const char* name; TestFn fn; } g_tests[128];
+static int g_count = 0;
+static void register_test(const char* name, TestFn fn) { g_tests[g_count].name = name; g_tests[g_count].fn = fn; g_count++; }
+
+// ---------- helpers ----------
+// payload lệnh 3: tien[8] lit[8] dauCham[1] trangThai[1] thoiGian[12] (+ phần thừa tuỳ chọn)
+static char g_payload[80];
+static const char* txnPayload(const char* amount8, const char* volume8, char dot, char status, const char* time12,
+                              const char* extra = "") {
+  snprintf(g_payload, sizeof g_payload, "%s%s%c%c%s%s", amount8, volume8, dot, status, time12, extra);
+  return g_payload;
+}
+
+static bool parse(const char* p, PumpTxn& t) { return parseTxn(p, (uint8_t)strlen(p), t); }
+
+static PumpTxn txn(uint32_t amount, bool done, const char* time12 = "041226203000", uint32_t vol = 5581) {
+  char a[9], v[9];
+  snprintf(a, sizeof a, "%08lu", (unsigned long)amount);
+  snprintf(v, sizeof v, "%08lu", (unsigned long)vol);
+  PumpTxn t{};
+  parse(txnPayload(a, v, '3', done ? '1' : '0', time12), t);
+  return t;
+}
+
+static FrameReader::Feed feedAll(FrameReader& r, const char* bytes) {
+  FrameReader::Feed last = FrameReader::Feed::More;
+  for (; *bytes; bytes++) {
+    last = r.feed(*bytes);
+    if (last != FrameReader::Feed::More) break;
+  }
+  return last;
+}
+
+// =====================================================================
+// 1. Khung RS485 + parser
+// =====================================================================
+TEST(frame_valid_and_garbage_around) {
+  FrameReader r; r.reset();
+  CHECK(feedAll(r, "xx\r\n<0012000000005581" "31" "041226203000>") == FrameReader::Feed::Frame);
+  CHECK_STR(r.data(), "0012000000005581" "31" "041226203000");
+  CHECK_EQ(r.length(), 30);
+}
+
+TEST(frame_restart_on_second_open_bracket) {
+  FrameReader r; r.reset();
+  CHECK(feedAll(r, "<013<21500>") == FrameReader::Feed::Frame);
+  CHECK_STR(r.data(), "21500");   // phần trước '<' thứ hai bị bỏ
+}
+
+TEST(frame_without_close_is_never_complete) {
+  FrameReader r; r.reset();
+  CHECK(feedAll(r, "<00120000") == FrameReader::Feed::More);
+}
+
+TEST(frame_overflow_reports_and_recovers) {
+  FrameReader r; r.reset();
+  char longFrame[PUMP_FRAME_MAX + 13];
+  memset(longFrame, '7', sizeof longFrame);
+  longFrame[0] = '<';
+  longFrame[sizeof longFrame - 2] = '>';
+  longFrame[sizeof longFrame - 1] = 0;
+  CHECK(feedAll(r, longFrame) == FrameReader::Feed::Overflow);
+  CHECK_EQ(strlen(r.data()), (size_t)PUMP_FRAME_MAX);   // vẫn kết thúc 0, không tràn
+  r.reset();
+  CHECK(feedAll(r, "<21500>") == FrameReader::Feed::Frame);  // khung sau vẫn đọc được
+  CHECK_STR(r.data(), "21500");
+}
+
+TEST(frame_empty) {
+  FrameReader r; r.reset();
+  CHECK(feedAll(r, "<>") == FrameReader::Feed::Frame);
+  CHECK_EQ(r.length(), 0);
+  PumpTxn t{};
+  CHECK(!parseTxn(r.data(), r.length(), t));
+}
+
+TEST(parse_txn_fields) {
+  PumpTxn t{};
+  CHECK(parse(txnPayload("00120000", "00005581", '3', '1', "041226203000"), t));
+  CHECK_EQ(t.amount, 120000u);
+  CHECK_EQ(t.volumeRaw, 5581u);
+  CHECK_EQ(t.decimals, 3);
+  CHECK_STR(t.status, "1");
+  CHECK(t.done);
+  CHECK_STR(t.time, "041226203000");
+
+  CHECK(parse(txnPayload("00000000", "00000000", '0', '0', "000000000000"), t));
+  CHECK_EQ(t.amount, 0u);
+  CHECK(!t.done);
+  CHECK(parse(txnPayload("99999999", "99999999", '4', '1', "311299235959"), t));
+  CHECK_EQ(t.amount, 99999999u);
+  CHECK_EQ(t.decimals, 4);
+}
+
+TEST(parse_txn_rejects_bad_frames) {
+  PumpTxn t{};
+  char ok[64];
+  strcpy(ok, txnPayload("00120000", "00005581", '3', '1', "041226203000"));
+  CHECK(!parseTxn(ok, 29, t));                                                       // thiếu 1 ký tự
+  CHECK(!parse("", t));
+  CHECK(!parse(txnPayload("0012O000", "00005581", '3', '1', "041226203000"), t));    // chữ O thay số 0
+  CHECK(!parse(txnPayload("00120000", "0000558 ", '3', '1', "041226203000"), t));    // khoảng trắng
+  CHECK(!parse(txnPayload("-0120000", "00005581", '3', '1', "041226203000"), t));
+  CHECK(!parse(txnPayload("00120000", "00005581", '5', '1', "041226203000"), t));    // dauCham ngoài 0..4
+  CHECK(!parse(txnPayload("00120000", "00005581", 'x', '1', "041226203000"), t));
+  CHECK(parse(txnPayload("00120000", "00005581", '3', '1', "041226203000", "EXTRA"), t));   // dài hơn: phần thừa bị bỏ qua (khung nhận được giới hạn PUMP_FRAME_MAX)
+}
+
+TEST(parse_price) {
+  uint32_t p = 0;
+  CHECK(parsePrice("21500", 5, p)); CHECK_EQ(p, 21500u);
+  CHECK(!parsePrice("00000", 5, p));   // giá 0 = không hợp lệ
+  CHECK(!parsePrice("2150", 4, p));
+  CHECK(!parsePrice("21a00", 5, p));
+  CHECK(!parsePrice("", 0, p));
+}
+
+TEST(address_format) {
+  char out[3] = {0};
+  CHECK_EQ(formatAddr(1, out), 2); out[2] = 0; CHECK_STR(out, "01");
+  CHECK_EQ(formatAddr(16, out), 2); out[2] = 0; CHECK_STR(out, "16");
+}
+
+TEST(fingerprint_ignores_status_but_not_sale_fields) {
+  PumpTxn active = txn(120000, false), done = txn(120000, true);
+  CHECK_EQ(active.fp, done.fp);                                // cùng lần bơm, chỉ khác trạng thái
+  CHECK(txn(120000, true, "041226203001").fp != done.fp);      // khác giờ
+  CHECK(txn(120001, true).fp != done.fp);                      // khác tiền
+  CHECK(txn(120000, true, "041226203000", 5582).fp != done.fp);
+}
+
+// =====================================================================
+// 2. Phát hiện giao dịch hoàn tất
+// =====================================================================
+TEST(commit_only_on_active_to_done) {
+  uint8_t st = PUMP_ST_UNKNOWN;
+  CHECK(!evaluateReading(st, true, 0, txn(7000, false)));    // boot, đang bơm
+  CHECK(!evaluateReading(st, true, 0, txn(50000, false)));
+  CHECK(evaluateReading(st, true, 0, txn(120000, true)));    // đang bơm -> xong: CHỐT
+  CHECK(!evaluateReading(st, true, 0, txn(120000, true)));   // vẫn xong: không chốt lại
+  CHECK(!evaluateReading(st, true, 0, txn(120000, true)));
+  CHECK(!evaluateReading(st, true, 0, txn(0, false)));       // lần bơm mới bắt đầu
+  CHECK(evaluateReading(st, true, 0, txn(30000, true, "041226204500")));   // lần 2: CHỐT
+}
+
+TEST(no_recommit_after_reboot_same_fingerprint) {
+  PumpTxn last = txn(120000, true);
+  uint8_t st = PUMP_ST_UNKNOWN;                               // vừa reboot
+  CHECK(!evaluateReading(st, true, last.fp, last));
+  CHECK_EQ(st, PUMP_ST_DONE);
+  CHECK(!evaluateReading(st, true, last.fp, last));
+}
+
+TEST(commit_after_reboot_when_sale_finished_during_reboot) {
+  PumpTxn previous = txn(120000, true), finishedWhileDown = txn(80000, true, "041226210000");
+  uint8_t st = PUMP_ST_UNKNOWN;
+  CHECK(evaluateReading(st, true, previous.fp, finishedWhileDown));
+}
+
+TEST(first_install_commits_displayed_sale_once) {
+  uint8_t st = PUMP_ST_UNKNOWN;
+  CHECK(evaluateReading(st, false, 0, txn(120000, true)));
+  CHECK(!evaluateReading(st, false, 0, txn(120000, true)));
+}
+
+TEST(zero_amount_never_commits) {
+  uint8_t st = PUMP_ST_ACTIVE;
+  CHECK(!evaluateReading(st, true, 0, txn(0, true)));         // nhấc cò rồi gác, không bơm
+  st = PUMP_ST_UNKNOWN;
+  CHECK(!evaluateReading(st, false, 0, txn(0, true)));
+}
+
+TEST(reboot_mid_pumping_then_done_commits) {
+  uint8_t st = PUMP_ST_UNKNOWN;
+  CHECK(!evaluateReading(st, true, 123, txn(40000, false)));
+  CHECK(evaluateReading(st, true, 123, txn(90000, true)));
+}
+
+// =====================================================================
+// 3. seq / txid
+// =====================================================================
+TEST(seq_increments_from_record) {
+  CHECK_EQ(nextSeq(true, 41, true, 999), 42u);
+  CHECK_EQ(nextSeq(true, 41, false, 0), 42u);
+}
+
+TEST(seq_seeded_from_rtc_seconds) {
+  ClockTime t{};
+  CHECK(rtc::parse("2026-12-04 20:30:00", t));
+  CHECK_EQ(rtc::secondsSince2000(t), 849731400u);              // Python: (2026-12-04 20:30 - 2000-01-01)
+  CHECK_EQ(nextSeq(false, 0, true, rtc::secondsSince2000(t)), 849731400u);
+  CHECK_EQ(nextSeq(false, 0, false, 0), 1u);                   // RTC hỏng
+}
+
+TEST(seconds_since_2000_known_values) {
+  ClockTime t{};
+  CHECK(rtc::parse("2024-02-29 23:59:59", t)); CHECK_EQ(rtc::secondsSince2000(t), 762566399u);
+  CHECK(rtc::parse("2024-03-01 00:00:00", t)); CHECK_EQ(rtc::secondsSince2000(t), 762566400u);
+  CHECK(rtc::parse("2099-12-31 23:59:59", t)); CHECK_EQ(rtc::secondsSince2000(t), 3155759999u);  // vẫn vừa uint32
+}
+
+TEST(reseed_after_sd_reset_is_above_previous_seqs) {
+  ClockTime t{};
+  rtc::parse("2026-12-04 08:00:00", t);
+  uint32_t seq = nextSeq(false, 0, true, rtc::secondsSince2000(t));
+  for (int i = 0; i < 500; i++) seq = nextSeq(true, seq, true, 0);   // 500 sale trong ngày (<= 1 sale/giây)
+  rtc::parse("2026-12-04 20:00:00", t);                               // thẻ bị format lúc 20:00
+  CHECK(nextSeq(false, 0, true, rtc::secondsSince2000(t)) > seq);
+}
+
+TEST(rtc_parse_rejects_invalid) {
+  ClockTime t{};
+  CHECK(!rtc::parse("2026-02-30 10:00:00", t));
+  CHECK(!rtc::parse("2023-12-04 10:00:00", t));   // trước 2024 = RTC chưa đặt giờ
+  CHECK(!rtc::parse("2026-12-04 24:00:00", t));
+  CHECK(!rtc::parse("2026-12-04", t));
+  CHECK(!rtc::parse("hello", t));
+  CHECK(rtc::parse("2028-02-29 00:00:00", t));    // năm nhuận
+  char iso[32];
+  rtc::parse("2026-12-04 20:30:05", t);
+  rtc::formatIso(t, iso, sizeof iso);
+  CHECK_STR(iso, "2026-12-04T20:30:05+07:00");
+}
+
+TEST(txid_format_and_uniqueness) {
+  char a[40], b[40];
+  CHECK_EQ(formatTxId(a, sizeof a, "ST01", 1, 123), 11);
+  CHECK_STR(a, "ST01-01-123");
+  formatTxId(b, sizeof b, "ST01", 1, 123); CHECK_STR(a, b);          // cùng input -> cùng txid
+  formatTxId(b, sizeof b, "ST01", 1, 124); CHECK(strcmp(a, b) != 0);
+  formatTxId(b, sizeof b, "ST01", 2, 123); CHECK(strcmp(a, b) != 0);
+  formatTxId(b, sizeof b, "ST02", 1, 123); CHECK(strcmp(a, b) != 0);
+  // Không thể đụng nhau qua dấu '-': stationCode cấm '-' (config.cpp), dispenser luôn 2 số
+  int n = formatTxId(a, sizeof a, "ABCDEFGHIJKLMNOP", 16, 4294967295u);
+  CHECK_STR(a, "ABCDEFGHIJKLMNOP-16-4294967295");
+  CHECK(n > 0 && n < 40);
+}
+
+// =====================================================================
+// 4. Chuẩn hoá
+// =====================================================================
+TEST(fuel_name_sanitized) {
+  char s1[] = "X\xE1ng E5";            sanitizeFuelName(s1); CHECK_STR(s1, "X?ng E5");
+  char s2[] = "X\xC4\x83ng";           sanitizeFuelName(s2); CHECK_STR(s2, "X??ng");   // UTF-8 2 byte -> 2 '?'
+  char s3[] = "DO \"0,05\" \\S";       sanitizeFuelName(s3); CHECK_STR(s3, "DO  0,05   S");
+  char s4[] = "RON\t95\x7F";           sanitizeFuelName(s4); CHECK_STR(s4, "RON?95?");
+  char s5[] = "";                      sanitizeFuelName(s5); CHECK_STR(s5, "");
+  char s6[] = "RON 95-III";            sanitizeFuelName(s6); CHECK_STR(s6, "RON 95-III");
+}
+
+TEST(volume_rounding) {
+  uint32_t v; uint8_t d;
+  roundVolume(60455, 4, v, d); CHECK_EQ(v, 6046u); CHECK_EQ(d, 3);     // 6.0455 -> 6.046 (nửa lên)
+  roundVolume(60454, 4, v, d); CHECK_EQ(v, 6045u);
+  roundVolume(5581, 3, v, d);  CHECK_EQ(v, 5581u); CHECK_EQ(d, 3);     // đã 3 số lẻ: giữ nguyên
+  roundVolume(6, 0, v, d);     CHECK_EQ(v, 6u);    CHECK_EQ(d, 0);
+  roundVolume(99999999, 4, v, d); CHECK_EQ(v, 10000000u);              // 9999.9999 -> 10000.000, không tràn
+  char s[16];
+  formatScaled(6046, 3, s, sizeof s); CHECK_STR(s, "6.046");
+  formatScaled(5, 3, s, sizeof s);    CHECK_STR(s, "0.005");
+  formatScaled(0, 3, s, sizeof s);    CHECK_STR(s, "0.000");
+  formatScaled(6, 0, s, sizeof s);    CHECK_STR(s, "6");
+  formatScaled(10000000, 3, s, sizeof s); CHECK_STR(s, "10000.000");
+}
+
+TEST(derive_price) {
+  CHECK_EQ(derivePrice(txn(120000, true)), 21502u);                    // Python: round(120000/5.581)
+  CHECK_EQ(derivePrice(txn(0, true, "041226203000", 0)), 0u);          // lít 0 -> 0, không chia cho 0
+  PumpTxn t = txn(20120, true, "041226203000", 1000);
+  CHECK_EQ(derivePrice(t), 20120u);
+}
+
+TEST(derive_price_overflow_is_not_garbage) {
+  // Khung hỏng/khác thường: 99.999.999 đ cho 0,0001 L -> 999.999.990.000 không vừa uint32.
+  PumpTxn t{};
+  CHECK(parse(txnPayload("99999999", "00000001", '4', '1', "041226203000"), t));
+  uint32_t p = derivePrice(t);
+  CHECK(p == 0);   // 0 = "không xác định", KHÔNG được là một số bị cắt bớt bit gửi lên server
+}
+
+// =====================================================================
+// 5. JSON + HTTP
+// =====================================================================
+TEST(json_typical) {
+  char out[384];
+  size_t n = buildTxnJson(out, sizeof out, "ST99", 1, 412695347, "RON 95-III", 21500, txn(120000, true),
+                          "2026-12-04T20:30:00+07:00");
+  CHECK_STR(out, "{\"stationId\":\"ST99\",\"dispenser\":\"01\",\"pumpCode\":\"412695347\","
+                 "\"deviceTxId\":\"ST99-01-412695347\",\"fuelType\":\"RON 95-III\",\"unitPrice\":21500,"
+                 "\"volume\":5.581,\"amount\":120000,\"finishedAt\":\"2026-12-04T20:30:00+07:00\"}");
+  CHECK_EQ(n, strlen(out));
+}
+
+TEST(json_zero_amount_empty_fuel_no_clock) {
+  char out[384];
+  PumpTxn t{};
+  parse(txnPayload("00000000", "00000000", '3', '1', "041226203000"), t);
+  CHECK(buildTxnJson(out, sizeof out, "ST99", 2, 7, "", 0, t, nullptr) > 0);
+  CHECK_STR(out, "{\"stationId\":\"ST99\",\"dispenser\":\"02\",\"pumpCode\":\"7\",\"deviceTxId\":\"ST99-02-7\","
+                 "\"fuelType\":\"\",\"unitPrice\":0,\"volume\":0.000,\"amount\":0,\"finishedAt\":null}");
+}
+
+TEST(json_rounds_volume_to_three_decimals) {
+  char out[384];
+  PumpTxn t{};
+  parse(txnPayload("00120000", "00060455", '4', '1', "041226203000"), t);
+  buildTxnJson(out, sizeof out, "ST99", 3, 1, "DO", 19850, t, nullptr);
+  CHECK(strstr(out, "\"volume\":6.046,") != nullptr);
+}
+
+TEST(json_worst_case_fits_and_overflow_is_safe) {
+  char out[384];
+  PumpTxn t{};
+  parse(txnPayload("99999999", "99999999", '3', '1', "311299235959"), t);
+  size_t n = buildTxnJson(out, sizeof out, "ABCDEFGHIJKLMNOP", 16, 4294967295u, "ABCDEFGHIJKLMNOPQRSTUVW",
+                          99999, t, "2099-12-31T23:59:59+07:00");
+  CHECK(n > 0 && n < sizeof out);
+  CHECK_EQ(n, (size_t)252);   // khớp số đo bằng firmware/tools/replay_ingest.sh
+
+  char small[100];
+  memset(small, 'Z', sizeof small);
+  CHECK_EQ(buildTxnJson(small, 60, "ST99", 1, 1, "RON", 1, t, nullptr), (size_t)0);   // không vừa -> 0
+  CHECK(small[59] == 0 && small[60] == 'Z');                                          // không ghi tràn
+}
+
+TEST(http_header_format) {
+  const char* body = "{\"a\":1}";
+  char h[340];
+  size_t n = buildRequestHeader(h, sizeof h, "/api/v1/ingest/transaction", "192.168.1.10", 8080, "ST99",
+                                "sg_devtestkey_ST99", strlen(body));
+  CHECK_STR(h, "POST /api/v1/ingest/transaction HTTP/1.1\r\n"
+               "Host: 192.168.1.10:8080\r\n"
+               "X-Station-Id: ST99\r\n"
+               "X-Api-Key: sg_devtestkey_ST99\r\n"
+               "Content-Type: application/json\r\n"
+               "Content-Length: 7\r\n"
+               "Connection: close\r\n\r\n");
+  CHECK_EQ(n, strlen(h));
+}
+
+TEST(http_header_content_length_matches_real_body) {
+  char body[384], h[340];
+  size_t len = buildTxnJson(body, sizeof body, "ST99", 1, 412695347, "RON 95-III", 21500, txn(120000, true),
+                            "2026-12-04T20:30:00+07:00");
+  buildRequestHeader(h, sizeof h, "/api/v1/ingest/transaction", "relay.example", 80, "ST99", "k", len);
+  char expect[40];
+  snprintf(expect, sizeof expect, "Content-Length: %u\r\n", (unsigned)len);
+  CHECK(strstr(h, expect) != nullptr);
+  CHECK_EQ(len, (size_t)207);   // khớp replay_ingest.sh (body=207B)
+}
+
+TEST(http_header_worst_case_and_overflow) {
+  char h[340];
+  char key[64], host[48];
+  memset(key, 'k', 63); key[63] = 0; memcpy(key, "sg_", 3);
+  memset(host, 'h', 47); host[47] = 0;
+  size_t n = buildRequestHeader(h, sizeof h, "/api/v1/ingest/heartbeat", host, 65535,
+                                "ABCDEFGHIJKLMNOP", key, 383);
+  CHECK(n > 0 && n < sizeof h);
+  CHECK_EQ(buildRequestHeader(h, 50, "/x", "h", 80, "S", "k", 1), (size_t)0);
+}
+
+TEST(http_status_parse_and_classify) {
+  CHECK_EQ(parseHttpStatus("HTTP/1.1 200 "), 200);            // Tomcat: không có reason phrase
+  CHECK_EQ(parseHttpStatus("HTTP/1.1 401 Unauthorized"), 401);
+  CHECK_EQ(parseHttpStatus(""), 0);
+  CHECK_EQ(parseHttpStatus("garbage"), 0);
+  CHECK(classifyHttpStatus(200) == HttpOutcome::Success);
+  CHECK(classifyHttpStatus(204) == HttpOutcome::Success);
+  CHECK(classifyHttpStatus(401) == HttpOutcome::AuthFailed);
+  CHECK(classifyHttpStatus(403) == HttpOutcome::AuthFailed);
+  CHECK(classifyHttpStatus(400) == HttpOutcome::Rejected);
+  CHECK(classifyHttpStatus(404) == HttpOutcome::Rejected);
+  CHECK(classifyHttpStatus(408) == HttpOutcome::Retry);
+  CHECK(classifyHttpStatus(429) == HttpOutcome::Retry);
+  CHECK(classifyHttpStatus(500) == HttpOutcome::Retry);
+  CHECK(classifyHttpStatus(0) == HttpOutcome::Retry);          // lỗi mạng / timeout
+}
+
+// =====================================================================
+// 6. Đối soát lớp 4: Σ lít đã chốt vs Δ đồng hồ tổng (giá trị kỳ vọng tính bằng Python)
+// =====================================================================
+static PumpTxn saleMl(uint32_t volRaw, uint8_t decimals) {
+  PumpTxn t{};
+  t.amount = 100000;
+  t.volumeRaw = volRaw;
+  t.decimals = decimals;
+  t.done = true;
+  return t;
+}
+
+// Cửa sổ index 7, mốc 123.456,78 L, 2 giao dịch 5,581 L + 6,45 L = 12.031 mL
+static ReconWindow window2Sales(uint32_t fromSec = 0) {
+  ReconWindow w{};
+  reconOpen(w, 7, 12345678, 0, fromSec, false);
+  reconAddSale(w, saleMl(5581, 3));
+  reconAddSale(w, saleMl(645, 2));
+  return w;
+}
+
+TEST(volume_to_ml) {
+  CHECK_EQ(volumeToMl(5581, 3), 5581u);
+  CHECK_EQ(volumeToMl(645, 2), 6450u);
+  CHECK_EQ(volumeToMl(60455, 4), 6046u);   // làm tròn nửa lên
+  CHECK_EQ(volumeToMl(7, 0), 7000u);
+}
+
+TEST(ml_to_total_units_and_wrap_subtract) {
+  CHECK_EQ(mlToTotalUnits(5581), 558u);      // TOTAL_DECIMALS 2: 558,1 -> 558
+  CHECK_EQ(mlToTotalUnits(5585), 559u);      // 558,5 -> 559
+  CHECK_EQ(totalMinus(100, 30), 70u);
+  CHECK_EQ(totalMinus(10, 30), 999999980u);  // quay vòng 10^9
+}
+
+TEST(parse_totalizer_and_counter) {
+  uint32_t v = 0;
+  CHECK(parseTotalizer("012345678", 9, v));
+  CHECK_EQ(v, 12345678u);
+  CHECK(parseTotalizer("999999999", 9, v));
+  CHECK_EQ(v, 999999999u);
+  CHECK(!parseTotalizer("01234567", 8, v));   // thiếu ký tự
+  CHECK(!parseTotalizer("0123x5678", 9, v));
+  CHECK(parseCounter("000000042", 9, v));
+  CHECK_EQ(v, 42u);
+}
+
+TEST(recon_ok_within_tolerance) {
+  ReconWindow w = window2Sales();
+  CHECK_EQ(w.recordedMl, 12031u);
+  CHECK_EQ((unsigned)w.sales, 2u);
+  ReconResult r = reconcile(w, 12346881, false, 0, false);   // đồng hồ +12,03 L
+  CHECK(r.status == ReconStatus::Ok);
+  CHECK_EQ(r.meterMl, 12030u);
+  CHECK_EQ(r.diffMl, -1);
+  CHECK_EQ(r.counterDelta, -1);
+}
+
+TEST(recon_missing_keeps_positive_sign) {   // đồng hồ chạy thêm 2 L không có giao dịch -> THIẾU data
+  ReconResult r = reconcile(window2Sales(), 12347081, false, 0, false);
+  CHECK(r.status == ReconStatus::Missing);
+  CHECK_EQ(r.meterMl, 14030u);
+  CHECK_EQ(r.diffMl, 1999);
+}
+
+TEST(recon_excess_keeps_negative_sign) {    // ghi nhiều hơn đồng hồ -> DƯ, khác hướng với thiếu
+  ReconWindow w{};
+  reconOpen(w, 1, 1000, 0, 0, false);
+  reconAddSale(w, saleMl(5000, 3));
+  ReconResult r = reconcile(w, 1000, false, 0, false);
+  CHECK(r.status == ReconStatus::Excess);
+  CHECK_EQ(r.diffMl, -5000);
+}
+
+TEST(recon_tolerance_and_forced) {
+  ReconWindow w = window2Sales();
+  CHECK_EQ(reconTolerance(w, false), 40u);                                 // 30 + 2 x 5
+  CHECK_EQ(reconTolerance(w, true), 290u);
+  uint32_t endPlus39 = 12345678 + 1207;                                    // 12.070 mL -> lệch +39: trong dung sai
+  CHECK(reconcile(w, endPlus39, false, 0, false).status == ReconStatus::Ok);
+  uint32_t endPlus49 = 12345678 + 1208;                                    // 12.080 mL -> lệch +49 > 40
+  CHECK(reconcile(w, endPlus49, false, 0, false).status == ReconStatus::Missing);
+  ReconResult forced = reconcile(w, endPlus49, false, 0, true);            // đóng cưỡng bức: dung sai 290
+  CHECK(forced.status == ReconStatus::Ok);
+  CHECK(forced.forced);
+  w.forcedOpen = true;                                                     // mở cưỡng bức cũng nới dung sai
+  CHECK_EQ(reconTolerance(w, false), 290u);
+}
+
+TEST(recon_downtime_gap_after_reboot) {
+  ReconWindow w = window2Sales();
+  w.afterReboot = true;                                                    // khôi phục từ SD lúc boot
+  ReconResult r = reconcile(w, 12347081, false, 0, false);
+  CHECK(r.status == ReconStatus::DowntimeGap);
+  CHECK_EQ(r.diffMl, 1999);
+  CHECK(reconcile(w, 12346881, false, 0, false).status == ReconStatus::Ok);   // khớp thì không báo giả
+  reconOpen(w, 8, 12346881, 0, 0, false);
+  CHECK(!w.afterReboot);                                                   // cửa sổ mới không còn cờ reboot
+}
+
+TEST(recon_idle_window_is_ok) {
+  ReconWindow w{};
+  reconOpen(w, 1, 1000, 0, 0, false);
+  ReconResult r = reconcile(w, 1000, false, 0, false);
+  CHECK(r.status == ReconStatus::Ok);
+  CHECK_EQ(r.meterMl, 0u);
+}
+
+TEST(recon_rollover_and_reset) {
+  ReconWindow w{};
+  reconOpen(w, 1, 999999900, 0, 0, false);
+  reconAddSale(w, saleMl(1500, 3));
+  ReconResult r = reconcile(w, 50, false, 0, false);       // quay vòng qua 10^9
+  CHECK(r.status == ReconStatus::Ok);
+  CHECK_EQ(r.meterMl, 1500u);
+  reconOpen(w, 2, 500000, 0, 0, false);
+  r = reconcile(w, 100, false, 0, false);                  // tụt giữa chừng -> reset (tổng ca?)
+  CHECK(r.status == ReconStatus::Reset);
+  CHECK_EQ(r.meterMl, 0u);
+}
+
+TEST(recon_counter_direction) {
+  ReconWindow w{};
+  reconOpen(w, 1, 1000, 10, 0, false);
+  reconAddSale(w, saleMl(1000, 3));
+  reconAddSale(w, saleMl(1000, 3));
+  ReconResult r = reconcile(w, 1200, true, 13, false);     // lít khớp nhưng trụ đếm 3 lần -> thiếu
+  CHECK(r.status == ReconStatus::Missing);
+  CHECK_EQ(r.counterDelta, 3);
+  CHECK(reconcile(w, 1200, true, 11, false).status == ReconStatus::Excess);
+  CHECK(reconcile(w, 1200, true, 12, false).status == ReconStatus::Ok);
+  CHECK(reconcile(w, 1200, true, 5, false).status == ReconStatus::Reset);
+}
+
+TEST(recon_sale_before_window_opens_is_ignored) {
+  ReconWindow w{};
+  reconAddSale(w, saleMl(5000, 3));
+  CHECK(!w.open);
+  CHECK_EQ(w.recordedMl, 0u);
+  CHECK_EQ((unsigned)w.sales, 0u);
+}
+
+TEST(recon_report_policy_snapshot_every_4) {
+  ReconWindow w{};
+  ReconResult ok{ReconStatus::Ok, 0, 0, 0, -1, false};
+  ReconResult miss{ReconStatus::Missing, 0, 0, 100, -1, false};
+  w.index = 8;
+  CHECK(reconShouldReport(w, ok));        // mốc dương định kỳ
+  w.index = 9;
+  CHECK(!reconShouldReport(w, ok));
+  CHECK(reconShouldReport(w, miss));      // lệch thì luôn báo
+}
+
+TEST(seconds_roundtrip) {
+  ClockTime t;
+  rtc::fromSecondsSince2000(849731400, t);
+  CHECK_EQ(t.year, 26); CHECK_EQ(t.month, 12); CHECK_EQ(t.day, 4);
+  CHECK_EQ(t.hour, 20); CHECK_EQ(t.minute, 30); CHECK_EQ(t.second, 0);
+  rtc::fromSecondsSince2000(762566399, t);   // 2024-02-29 23:59:59
+  CHECK_EQ(t.month, 2); CHECK_EQ(t.day, 29); CHECK_EQ(t.second, 59);
+  rtc::fromSecondsSince2000(762566400, t);   // 2024-03-01 00:00:00
+  CHECK_EQ(t.month, 3); CHECK_EQ(t.day, 1);
+  rtc::fromSecondsSince2000(3155759999UL, t);
+  CHECK_EQ(t.year, 99); CHECK_EQ(t.month, 12); CHECK_EQ(t.day, 31); CHECK_EQ(t.hour, 23);
+  ClockTime u{26, 12, 4, 20, 0, 0};
+  CHECK_EQ(rtc::secondsSince2000(u), 849729600u);
+}
+
+TEST(recon_json_format) {
+  ReconWindow w = window2Sales(849729600);                 // mở 2026-12-04 20:00
+  ReconResult r = reconcile(w, 12347081, false, 0, false);
+  char out[448];
+  size_t n = buildReconJson(out, sizeof out, "ST01", 1, w, r, 849730500);   // đóng 20:15
+  CHECK_STR(out, "{\"stationId\":\"ST01\",\"dispenser\":\"01\",\"reconId\":\"ST01-01-W7\",\"windowIndex\":7,"
+                 "\"status\":\"MISSING\",\"totalStart\":12345678,\"totalEnd\":12347081,\"totalDecimals\":2,"
+                 "\"meterMl\":14030,\"recordedMl\":12031,\"diffMl\":1999,\"sales\":2,\"counterDelta\":null,"
+                 "\"afterReboot\":false,\"forced\":false,"
+                 "\"from\":\"2026-12-04T20:00:00+07:00\",\"to\":\"2026-12-04T20:15:00+07:00\"}");
+  CHECK_EQ(n, (size_t)337);
+
+  ReconWindow w2{};
+  reconOpen(w2, 3, 5, 0, 0, false);                        // không có RTC
+  ReconResult r2 = reconcile(w2, 1, false, 0, false);
+  buildReconJson(out, sizeof out, "ST01", 2, w2, r2, 0);
+  CHECK(strstr(out, "\"status\":\"RESET\"") != nullptr);
+  CHECK(strstr(out, "\"from\":null,\"to\":null}") != nullptr);
+}
+
+TEST(recon_id_is_window_index_not_numbers) {   // 2 lần lệch y hệt số liệu vẫn là 2 biên bản khác nhau
+  char a[448], b[448];
+  ReconWindow w = window2Sales();
+  ReconResult r = reconcile(w, 12347081, false, 0, false);
+  buildReconJson(a, sizeof a, "ST01", 1, w, r, 0);
+  w.index = 8;
+  buildReconJson(b, sizeof b, "ST01", 1, w, r, 0);
+  CHECK(strstr(a, "\"reconId\":\"ST01-01-W7\"") != nullptr);
+  CHECK(strstr(b, "\"reconId\":\"ST01-01-W8\"") != nullptr);
+}
+
+TEST(recon_json_worst_case_fits_and_overflow_is_safe) {
+  ReconWindow w{};
+  reconOpen(w, 4294967295UL, 999999999, 0, 3155759999UL, true);
+  w.afterReboot = true;
+  w.recordedMl = 4294967295UL;
+  w.sales = 65535;
+  ReconResult r{ReconStatus::DowntimeGap, 999999999, 4294967295UL, -2147483647L - 1, 2147483647L, true};
+  char out[448];
+  size_t n = buildReconJson(out, sizeof out, "AAAAAAAAAAAAAAAA", 16, w, r, 3155759999UL);
+  CHECK_EQ(n, (size_t)411);                       // đo bằng Python; buffer poller/uploader = 448
+  CHECK_EQ(buildReconJson(out, 100, "ST01", 1, w, r, 0), (size_t)0);
+}
+
+// ---------- bản ghi bền /SEQ (seq + cửa sổ đối soát) ----------
+TEST(pump_record_roundtrip) {
+  PumpRecord r{};
+  r.seq = 123; r.fp = 0xDEADBEEF; r.gen = 5;
+  r.win = window2Sales(849729600);
+  r.win.afterReboot = true;                       // KHÔNG được lưu
+  char line[140];
+  size_t n = formatPumpRecord(line, sizeof line, r);
+  CHECK_STR(line, "123 3735928559 5 1 7 849729600 12345678 0 12031 2 2991754881\n");
+  CHECK_EQ(n, (size_t)61);
+  PumpRecord x{};
+  CHECK(parsePumpRecord(line, x));
+  CHECK_EQ(x.seq, 123u); CHECK_EQ(x.fp, 0xDEADBEEFu); CHECK_EQ(x.gen, 5u);
+  CHECK(x.win.open); CHECK(!x.win.forcedOpen); CHECK(!x.win.afterReboot);
+  CHECK_EQ(x.win.index, 7u); CHECK_EQ(x.win.startTotal, 12345678u);
+  CHECK_EQ(x.win.recordedMl, 12031u); CHECK_EQ((unsigned)x.win.sales, 2u);
+}
+
+TEST(pump_record_rejects_torn_write_and_reads_old_format) {
+  PumpRecord x{};
+  CHECK(!parsePumpRecord("123 3735928559 5 1 7 849729600 12345678 0 12031 2 2991754880\n", x));   // check sai
+  CHECK(!parsePumpRecord("123 3735928559 5 1 7 8497", x));                                       // ghi dở
+  CHECK(!parsePumpRecord("", x));
+  CHECK(parsePumpRecord("42 7 2779096456\n", x));                    // firmware 0.2/0.3: chỉ seq/fp
+  CHECK_EQ(x.seq, 42u); CHECK_EQ(x.fp, 7u); CHECK_EQ(x.gen, 0u);
+  CHECK(!x.win.open); CHECK_EQ(x.win.index, 0u);                     // chưa có cửa sổ -> lấy mốc, không báo giả
+  char big[160];
+  PumpRecord m{};
+  m.seq = m.fp = m.gen = 0xFFFFFFFFUL;
+  m.win.open = m.win.forcedOpen = true;
+  m.win.index = m.win.fromSec = m.win.startTotal = m.win.startCount = m.win.recordedMl = 0xFFFFFFFFUL;
+  m.win.sales = 65535;
+  CHECK_EQ(formatPumpRecord(big, sizeof big, m), (size_t)107);        // vừa buffer 140 trong txqueue.cpp
+  CHECK(parsePumpRecord(big, x));
+  CHECK(x.win.forcedOpen);
+}
+
+TEST(pump_record_pick_newest) {
+  PumpRecord a{}, b{}, out{};
+  a.gen = 6; a.seq = 10;
+  b.gen = 7; b.seq = 10;               // cùng seq, b ghi sau (vd đóng cửa sổ)
+  CHECK(pickPumpRecord(true, a, true, b, out));
+  CHECK_EQ(out.gen, 7u);
+  CHECK(pickPumpRecord(true, a, false, b, out));
+  CHECK_EQ(out.gen, 6u);
+  PumpRecord oa{}, ob{};                // định dạng cũ: gen = 0 -> theo seq
+  oa.seq = 5; ob.seq = 6;
+  CHECK(pickPumpRecord(true, oa, true, ob, out));
+  CHECK_EQ(out.seq, 6u);
+  CHECK(!pickPumpRecord(false, a, false, b, out));
+}
+
+// =====================================================================
+// 7. Đọc-khi-SETTLED + đọc-kép xác nhận (§12.2)
+// =====================================================================
+TEST(stable_needs_two_identical_reads) {
+  StableRead s;
+  stableStart(s);
+  CHECK(stableFeed(s, 100, 2, 5) == Stable::More);
+  CHECK(stableFeed(s, 100, 2, 5) == Stable::Confirmed);
+  CHECK_EQ(s.value, 100u);
+  CHECK_EQ((unsigned)s.tries, 2u);
+}
+
+TEST(stable_unsettled_then_settled_takes_final_value) {
+  // 19980 (chưa chốt) -> 20000 -> 20000: nhận 20000, không bao giờ nhận 19980
+  StableRead s;
+  stableStart(s);
+  CHECK(stableFeed(s, txnKey(txn(19980, true)), 2, 5) == Stable::More);
+  CHECK(stableFeed(s, txnKey(txn(20000, true)), 2, 5) == Stable::More);
+  CHECK(stableFeed(s, txnKey(txn(20000, true)), 2, 5) == Stable::Confirmed);
+  CHECK_EQ(s.value, txnKey(txn(20000, true)));
+}
+
+TEST(stable_gives_up_while_value_keeps_moving) {
+  StableRead s;
+  stableStart(s);
+  CHECK(stableFeed(s, 1, 2, 5) == Stable::More);
+  CHECK(stableFeed(s, 2, 2, 5) == Stable::More);
+  CHECK(stableFeed(s, 3, 2, 5) == Stable::More);
+  CHECK(stableFeed(s, 4, 2, 5) == Stable::More);
+  CHECK(stableFeed(s, 5, 2, 5) == Stable::GaveUp);
+  stableStart(s);                                      // lần quét sau bắt đầu lại sạch
+  CHECK(stableFeed(s, 5, 2, 5) == Stable::More);
+  CHECK(stableFeed(s, 5, 2, 5) == Stable::Confirmed);
+}
+
+TEST(stable_match_on_last_allowed_try_still_confirms) {
+  StableRead s;
+  stableStart(s);
+  for (uint32_t v = 1; v <= 3; v++) CHECK(stableFeed(s, v, 2, 4) == Stable::More);
+  CHECK(stableFeed(s, 3, 2, 4) == Stable::Confirmed);  // lần thứ 4 = max nhưng đã khớp -> nhận
+}
+
+TEST(stable_need_one_disables_confirmation) {
+  StableRead s;
+  stableStart(s);
+  CHECK(stableFeed(s, 42, 1, 5) == Stable::Confirmed);
+}
+
+TEST(stable_three_reads_mode) {
+  StableRead s;
+  stableStart(s);
+  CHECK(stableFeed(s, 7, 3, 6) == Stable::More);
+  CHECK(stableFeed(s, 7, 3, 6) == Stable::More);
+  CHECK(stableFeed(s, 8, 3, 6) == Stable::More);      // nhảy -> đếm lại từ 1
+  CHECK(stableFeed(s, 8, 3, 6) == Stable::More);
+  CHECK(stableFeed(s, 8, 3, 6) == Stable::Confirmed);
+}
+
+TEST(txn_key_separates_readings) {
+  CHECK_EQ(txnKey(txn(20000, true)), txnKey(txn(20000, true)));
+  CHECK(txnKey(txn(19980, true)) != txnKey(txn(20000, true)));
+  CHECK(txnKey(txn(20000, true, "041226203000", 1007)) != txnKey(txn(20000, true, "041226203000", 1008)));
+  CHECK(txnKey(txn(20000, true, "041226203000")) != txnKey(txn(20000, true, "041226203001")));
+}
+
+TEST(commit_flow_with_confirmation_uses_settled_amount) {
+  // Mô phỏng poller: đang bơm -> lần đọc "xong" đầu là 19980 (đủ điều kiện chốt) -> đọc lại tới khi đứng.
+  uint8_t st = PUMP_ST_UNKNOWN;
+  CHECK(!evaluateReading(st, true, 0, txn(15000, false)));
+  PumpTxn first = txn(19980, true);
+  CHECK(evaluateReading(st, true, 0, first));
+  StableRead s;
+  stableStart(s);
+  PumpTxn pending = first;
+  Stable r = stableFeed(s, txnKey(first), READ_CONFIRM_COUNT, READ_CONFIRM_MAX_TRIES);
+  const PumpTxn rereads[] = {txn(20000, true), txn(20000, true)};
+  for (const PumpTxn& t : rereads) {
+    if (r != Stable::More) break;
+    pending = t;
+    r = stableFeed(s, txnKey(t), READ_CONFIRM_COUNT, READ_CONFIRM_MAX_TRIES);
+  }
+  CHECK(r == Stable::Confirmed);
+  CHECK_EQ(pending.amount, 20000u);
+  CHECK(!evaluateReading(st, true, pending.fp, txn(20000, true)));   // vòng sau: không chốt lại
+}
+
+TEST(forced_close_total_never_dips_below_window_start) {
+  // Lỗi do test tích hợp tìm ra: đồng hồ cắt (179 đơn vị) nhưng lượng đang bơm làm tròn lên (1797 mL -> 180)
+  // -> mốc đóng thấp hơn mốc mở 1 đơn vị -> RESET giả.
+  CHECK_EQ(forcedCloseTotal(12345678u + 179u, 1797, true, 12345678u), 12345678u);
+  CHECK_EQ(forcedCloseTotal(12345678u + 500u, 1797, true, 12345678u), 12345678u + 320u);   // bình thường: chỉ trừ
+  CHECK_EQ(forcedCloseTotal(12345678u - 100u, 0, true, 12345678u), 12345678u - 100u);      // tụt 1 L: RESET thật, giữ
+  CHECK_EQ(forcedCloseTotal(500u, 1000, false, 0), 400u);                                 // chưa có cửa sổ: không kẹp
+  ReconWindow w{};
+  reconOpen(w, 1, 12345678u, 0, 0, false);
+  CHECK(reconcile(w, forcedCloseTotal(12345678u + 179u, 1797, true, w.startTotal), false, 0, true).status == ReconStatus::Ok);
+}
+
+TEST(rtc_parse_rejects_out_of_range_fields_before_narrowing) {
+  ClockTime t;
+  CHECK(!rtc::parse("2026-257-04 20:30:00", t));   // 257 & 0xFF = 1 -> từng lọt thành tháng 1
+  CHECK(!rtc::parse("2026-12-04 276:30:00", t));
+  CHECK(rtc::parse("2026-12-04 20:30:00", t));
+}
+
+int main() {
+  for (int i = 0; i < g_count; i++) {
+    g_test = g_tests[i].name;
+    int before = g_fail;
+    g_tests[i].fn();
+    printf("%s %s\n", g_fail == before ? "PASS" : "FAIL", g_test);
+  }
+  printf("\n%d tests, %d checks passed, %d failed\n", g_count, g_pass, g_fail);
+  return g_fail == 0 ? 0 : 1;
+}

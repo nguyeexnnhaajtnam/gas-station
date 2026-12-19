@@ -16,6 +16,10 @@ const SORT_LABELS: Record<string, string> = {
   'finishedAt,asc': 'Cũ nhất',
   'amount,desc': 'Số tiền giảm dần',
 };
+const SOURCE_LABELS: Record<string, { label: string; title: string }> = {
+  SEENPRO: { label: 'SeenPro', title: 'Lịch sử từ hệ thống SeenPro cũ' },
+  DEVICE: { label: 'Thiết bị', title: 'Giao dịch SEENGATE gửi thẳng về hệ thống mới' },
+};
 const INVOICE_LABELS: Record<string, string> = { '': 'Tất cả', ISSUED: 'Đã xuất', NOT_ISSUED: 'Chưa xuất' };
 
 @Component({
@@ -128,6 +132,14 @@ export class PumpCodeHistoryComponent {
 
   tone(state: string): TagTone {
     return state === 'ISSUED' ? 'success' : 'neutral';
+  }
+
+  sourceLabel(source: string) {
+    return SOURCE_LABELS[source]?.label ?? source;
+  }
+
+  sourceTitle(source: string) {
+    return SOURCE_LABELS[source]?.title ?? '';
   }
 
   invoiceLabel(state: string) {

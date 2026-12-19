@@ -11,3 +11,8 @@ frontend/.angular/
 .m2/
 logs/seenpro/
 backend/logs/seenpro/
+.rescue_deps/
+.tmp/
+__pycache__/
+output/
+firmware.zip

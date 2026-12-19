@@ -87,7 +87,12 @@
         <tr>
           <td class="nowrap">
             <span class="cell-main mono">{{ item.pumpCode || '—' }}</span>
-            <span class="cell-sub">{{ item.dispenser || '—' }}</span>
+            <span class="cell-sub">
+              {{ item.dispenser || '—' }}
+              @if (item.source) {
+                <span class="source-badge" [class.device]="item.source === 'DEVICE'" [title]="sourceTitle(item.source)">{{ sourceLabel(item.source) }}</span>
+              }
+            </span>
           </td>
           <td class="nowrap">{{ item.fuelType || '—' }}</td>
           <td class="num">{{ item.volume | number: '1.2-2' }} L</td>
