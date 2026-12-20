@@ -49,12 +49,6 @@ static int64_t g_rtcBase = 850000000;   // ~2026-12 tính từ 2000
 void rtcSetNow(uint32_t s) { g_rtcBase = (int64_t)s - g_millis / 1000; }
 uint32_t rtcNow() { return (uint32_t)(g_rtcBase + g_millis / 1000); }
 
-static void timeString12(char* out) {   // ddMMyyHHmmss — thoiGian của khung lệnh 3
-  ClockTime t;
-  rtc::fromSecondsSince2000(rtcNow(), t);
-  snprintf(out, 13, "%02u%02u%02u%02u%02u%02u", t.day, t.month, t.year, t.hour, t.minute, t.second);
-}
-
 // ======================= SD =======================
 static std::string g_sdRoot;
 std::string sdFailWritePrefix;
@@ -98,35 +92,47 @@ void Pump::finishWith(uint32_t volMl) {
   doneVolMl = volMl;
   doneAmount = (uint32_t)((uint64_t)volMl * price / 1000);
   totalMl += volMl;
-  counter++;
-  timeString12(doneTime);
 }
 void Pump::finish() { finishWith(currentVolMl()); }
-void Pump::hiddenSale(uint32_t volMl) { totalMl += volMl; counter++; }
+void Pump::hiddenSale(uint32_t volMl) { totalMl += volMl; }
 
-static std::string pumpReply(Pump& p, char cmd) {
+// Mã hoá 1 trường 8 ký tự kiểu lệnh 3 thật: hàng đơn vị đứng TRƯỚC, vị trí không có chữ số -> ':' (không phải
+// '0'); value == 0 -> cả 8 ký tự ':' — [Verified] CLAUDE.md §14. out phải có >= 9 byte (8 ký tự + NUL).
+static void encode8(uint32_t value, char* out) {
+  for (uint8_t i = 0; i < 8; i++) {
+    out[i] = value == 0 ? ':' : (char)('0' + value % 10);
+    if (value) value /= 10;
+  }
+  out[8] = 0;
+}
+
+// addrStr: CHÍNH chuỗi địa chỉ mà MASTER vừa gửi (bus giả echo lại nguyên văn — trụ thật đánh địa chỉ >= 10 thế
+// nào vẫn là [Unknown], CLAUDE.md §14, nên echo verbatim là giả định an toàn nhất, không cần biết PUMP_ADDR_WIDTH).
+static std::string pumpReply(Pump& p, char cmd, const std::string& addrStr) {
   if (!p.script[(uint8_t)cmd].empty()) {
     std::string s = p.script[(uint8_t)cmd].front();
     p.script[(uint8_t)cmd].pop_front();
     return s;
   }
-  char out[64];
+  char out[40];
   switch (cmd) {
     case '3': {
-      char t[13];
-      uint32_t vol = p.currentVolMl(), amount = p.doneAmount;
-      if (p.active) { amount = (uint32_t)((uint64_t)vol * p.price / 1000); timeString12(t); }
-      else memcpy(t, p.doneTime, 13);
-      snprintf(out, sizeof out, "%08lu%08lu3%c%s", (unsigned long)amount, (unsigned long)vol, p.active ? '0' : '1', t);
+      uint32_t volMl = p.currentVolMl(), amount = p.doneAmount;
+      if (p.active) amount = (uint32_t)((uint64_t)volMl * p.price / 1000);
+      uint32_t volRaw = (volMl + 5) / 10;   // mL -> centilít (VOLUME_DECIMALS=2), làm tròn nửa lên
+      char a8[9], v8[9];
+      encode8(amount, a8);
+      encode8(volRaw, v8);
+      // status[0] = cờ [Unknown] (§14 mục 7, luôn '0' trong giả lập); status[1] = '8' đang bơm / '2' vừa xong.
+      snprintf(out, sizeof out, "%s%s%s0%c", addrStr.c_str(), a8, v8, p.active ? '8' : '2');
       return out;
     }
-    case '4': snprintf(out, sizeof out, "%05lu", (unsigned long)p.price); return out;
-    case '6': {
+    case '4': snprintf(out, sizeof out, "%s%05luS0", addrStr.c_str(), (unsigned long)p.price); return out;
+    case '7': {   // đồng hồ tổng (lệnh 7, KHÔNG phải lệnh 6) — trả THẲNG mL, 9 chữ số
       uint32_t ml = p.totalMl + (p.active ? p.currentVolMl() : 0);
-      snprintf(out, sizeof out, "%09lu", (unsigned long)(ml / 10));
+      snprintf(out, sizeof out, "%s%09luS0", addrStr.c_str(), (unsigned long)ml);
       return out;
     }
-    case '7': snprintf(out, sizeof out, "%09lu", (unsigned long)p.counter); return out;
   }
   return "!TIMEOUT";
 }
@@ -237,13 +243,16 @@ size_t HardwareSerial::write(uint8_t c) {
   if (!deTransmitting()) { busBytesDropped++; return 1; }   // DE đang ở chiều nghe: MAX485 không đẩy byte ra bus
   if (c == '<') g_busTx.clear();
   g_busTx.push_back((char)c);
-  if (c == '>' && g_busTx.size() >= 4) {   // "<AAc>" -> trụ AA, lệnh c
+  // "<A[A] c S d>" -> trụ A[A], lệnh c, hậu tố Sd — MỌI câu hỏi đều có hậu tố này ([Verified] CLAUDE.md §14).
+  if (c == '>' && g_busTx.size() >= 6 && g_busTx[g_busTx.size() - 3] == 'S') {
+    std::string content = g_busTx.substr(1, g_busTx.size() - 2);   // bỏ '<' '>'
+    char cmd = content[content.size() - 3];
+    std::string addrStr = content.substr(0, content.size() - 3);
     busRequests++;
-    char cmd = g_busTx[g_busTx.size() - 2];
     busRequestsByCmd[(uint8_t)cmd]++;
-    int addr = atoi(g_busTx.substr(1, g_busTx.size() - 3).c_str());
+    int addr = atoi(addrStr.c_str());
     if (addr > 0 && addr < 100 && g_pumps[addr].present) {
-      std::string payload = pumpReply(g_pumps[addr], cmd);
+      std::string payload = pumpReply(g_pumps[addr], cmd, addrStr);
       if (payload != "!TIMEOUT") {
         g_busPending = "<" + payload + ">";   // tới tai MASTER chỉ khi DE đã về chiều nghe
       }

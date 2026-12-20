@@ -91,6 +91,47 @@ size_t buildTxnJson(char* out, size_t len, const char* stationCode, uint8_t disp
   return (n > 0 && n < (int)len) ? (size_t)n : 0;
 }
 
+bool buildGapTxn(uint32_t gapMl, const PumpTxn& last18, PumpTxn& gap) {
+  if (gapMl == 0) return false;
+  uint32_t price = derivePrice(last18);
+  if (price == 0) return false;
+  gap = PumpTxn{};
+  gap.decimals = TXN_VOLUME_DECIMALS;
+  gap.volumeRaw = (gapMl + 5) / 10;   // mL -> centilít (TXN_VOLUME_DECIMALS=2), làm tròn nửa lên
+  uint64_t amount = ((uint64_t)gapMl * price + 500) / 1000;   // gapMl(mL) * giá(đ/L) / 1000, làm tròn nửa lên
+  gap.amount = amount > 0xFFFFFFFFULL ? 0xFFFFFFFFUL : (uint32_t)amount;
+  gap.status[0] = '0'; gap.status[1] = TXN_STATUS_DONE; gap.status[2] = 0;
+  gap.done = true;
+  gap.fp = fnv1a(reinterpret_cast<const char*>(&gapMl), sizeof gapMl);
+  return true;
+}
+
+size_t buildGapTxnJson(char* out, size_t len, const char* stationCode, uint8_t dispenser, uint32_t seq,
+                       const char* fuelName, uint32_t unitPrice, const PumpTxn& gap, const PumpTxn& last18,
+                       const char* finishedIso) {
+  char txid[40], volume[16], metaVolume[16], finished[32];
+  int k = formatTxId(txid, sizeof txid, stationCode, dispenser, seq);
+  if (k <= 0 || k >= (int)sizeof txid) return 0;
+  uint32_t vol; uint8_t dec;
+  roundVolume(gap.volumeRaw, gap.decimals, vol, dec);
+  formatScaled(vol, dec, volume, sizeof volume);
+  roundVolume(last18.volumeRaw, last18.decimals, vol, dec);
+  formatScaled(vol, dec, metaVolume, sizeof metaVolume);
+  if (finishedIso) {
+    k = snprintf_P(finished, sizeof finished, PSTR("\"%s\""), finishedIso);
+    if (k <= 0 || k >= (int)sizeof finished) return 0;
+  } else {
+    strcpy_P(finished, PSTR("null"));
+  }
+  int n = snprintf_P(out, len,
+      PSTR("{\"stationId\":\"%s\",\"dispenser\":\"%02u\",\"pumpCode\":\"%lu\",\"deviceTxId\":\"%s\","
+           "\"fuelType\":\"%s\",\"unitPrice\":%lu,\"volume\":%s,\"amount\":%lu,\"finishedAt\":%s,"
+           "\"gapFill\":true,\"gapMeta\":{\"lastActiveAmount\":%lu,\"lastActiveVolume\":%s}}"),
+      stationCode, dispenser, (unsigned long)seq, txid, fuelName, (unsigned long)unitPrice, volume,
+      (unsigned long)gap.amount, finished, (unsigned long)last18.amount, metaVolume);
+  return (n > 0 && n < (int)len) ? (size_t)n : 0;
+}
+
 size_t buildRequestHeader(char* out, size_t len, const char* path, const char* host, uint16_t port,
                           const char* stationCode, const char* apiKey, size_t contentLength) {
   int n = snprintf_P(out, len,

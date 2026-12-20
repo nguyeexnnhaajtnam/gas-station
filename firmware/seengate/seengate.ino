@@ -117,6 +117,10 @@ static void printStatus() {
     LOGF("!!! DOI SOAT: %lu lan lech/reset tu luc boot, %lu bien ban cho gui (/R)",
          (unsigned long)poller::reconMismatchCount(), (unsigned long)txq::recon.pending());
   }
+  if (poller::gapFillTxnCount()) {
+    LOGF("BU: %lu giao dich bu da tao tu luc boot (phat hien ngay sau x2, khong doi 15 phut)",
+         (unsigned long)poller::gapFillTxnCount());
+  }
   poller::printStatus();
 }
 
@@ -127,11 +131,12 @@ static size_t buildHeartbeat(char* buf, size_t len) {
   int n = snprintf_P(buf, len,
       PSTR("{\"stationId\":\"%s\",\"fw\":\"" FW_VERSION "\",\"uptimeS\":%lu,\"queued\":%lu,\"bad\":%lu,"
            "\"movedToBad\":%lu,\"reconOk\":%lu,\"reconMismatch\":%lu,\"reconPending\":%lu,\"unsettled\":%lu,"
-           "\"pumpsOnline\":%u,\"pumpsTotal\":%u,\"rtcOk\":%S,\"lastHttp\":%d}"),
+           "\"gapFill\":%lu,\"pumpsOnline\":%u,\"pumpsTotal\":%u,\"rtcOk\":%S,\"lastHttp\":%d}"),
       g_config.stationCode, (unsigned long)(millis() / 1000), (unsigned long)txq::main.pending(),
       (unsigned long)txq::bad.pending(), (unsigned long)uploader::movedToBadCount(),
       (unsigned long)poller::reconOkCount(), (unsigned long)poller::reconMismatchCount(),
-      (unsigned long)txq::recon.pending(), (unsigned long)poller::unsettledCommitCount(), poller::onlineCount(),
+      (unsigned long)txq::recon.pending(), (unsigned long)poller::unsettledCommitCount(),
+      (unsigned long)poller::gapFillTxnCount(), poller::onlineCount(),
       g_config.pumpCount, rtcOk ? PSTR("true") : PSTR("false"), uploader::lastStatus());
   return (n > 0 && n < (int)len) ? (size_t)n : 0;
 }
@@ -210,6 +215,12 @@ void setup() {
     fatal(ERR_CONFIG);
   }
   LOGF("tram %s, %u tru, backend %s:%u", g_config.stationCode, g_config.pumpCount, g_config.host, g_config.port);
+  // [Verified §14 mục 1]: capture chỉ thấy master gốc quét tối đa 8 trụ (địa chỉ 1-8). CHƯA rõ đây là giới hạn
+  // cứng của giao thức hay chỉ là cấu hình máy demo (SD dump khác từng thấy MAXSLAVE=16) -> không ép cứng, chỉ
+  // cảnh báo để kỹ thuật biết trước khi lắp trạm > 8 trụ (xem poller.h PUMP_COUNT_SOFT_MAX).
+  if (g_config.pumpCount > PUMP_COUNT_SOFT_MAX)
+    LOGF("CANH BAO: %u tru > %u - capture 2026-12-19 chua xac nhan giao thuc chay dung voi > 8 tru",
+         g_config.pumpCount, PUMP_COUNT_SOFT_MAX);
   if (!txq::begin()) fatal(ERR_QUEUE);
 
   Ethernet.init(PIN_ETH_CS);

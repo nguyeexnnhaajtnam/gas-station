@@ -72,6 +72,13 @@ size_t buildRequestHeader(char* out, size_t len, const char* path, const char* h
 #define RECON_TOL_FORCED_ML    250   // đóng/mở cưỡng bức lúc đang bơm: lít chạy thêm giữa 2 lần đọc (~0,2 s)
 #endif
 #define RECON_SNAPSHOT_EVERY   4     // cửa sổ KHỚP thứ 4, 8, 12... vẫn gửi biên bản OK (mốc dương cho backend)
+// [Verified §14 mục 5d/14.9]: đồng hồ tổng CHỈ lưu theo lít chẵn khi trụ mất điện -> tụt < 1 L lúc khởi động là
+// BÌNH THƯỜNG (không phải mất tiền). Dùng để chọn MỨC LOG khi đồng hồ tụt (closeWindow/GapCheck ở poller.cpp):
+// tụt < ngưỡng này -> coi là tròn số do mất điện, log nhẹ; tụt >= ngưỡng -> RESET thật, log biến cố. Cả 2 trường
+// hợp đều KHÔNG tạo giao dịch bù (không đủ cơ sở suy ra đã bơm bao nhiêu trước khi tụt).
+#ifndef RECON_MINOR_DROP_ML
+#define RECON_MINOR_DROP_ML    1000  // 1 L
+#endif
 
 struct ReconWindow {
   bool open;
@@ -117,6 +124,21 @@ const char* reconStatusName(ReconStatus s);
 // Body POST /api/v1/ingest/reconciliation. reconId = <station>-<trụ>-W<windowIndex> (idempotent, không phụ thuộc số liệu).
 size_t buildReconJson(char* out, size_t len, const char* stationCode, uint8_t dispenser, const ReconWindow& w,
                       const ReconResult& r, uint32_t nowSec);
+
+// ---------- Giao dịch BÙ (lớp 2-3): gặp x2 không đọc được số (';'), hoặc đồng hồ tổng vẫn lệch ngay sau khi
+// chốt bình thường (double-miss) -> bù NGAY bằng chênh lệch đồng hồ tổng, KHÔNG chờ cửa sổ đối soát 15 phút
+// đóng (CLAUDE.md §14 mục 11.2/14.10). Giá suy từ lần đọc "đang bơm" (status[1]='8') gần nhất còn nhớ được —
+// ảnh chụp đó đi kèm làm METADATA của CHÍNH giao dịch bù (không tạo giao dịch riêng, xem buildGapTxnJson).
+// gapMl phải là kết quả reconcile() Missing/DowntimeGap với diffMl > 0 — gọi ở poller.cpp, KHÔNG gọi khi Reset
+// (đồng hồ tụt: có thể mất điện/lỗi khác, không đủ cơ sở suy ra lượng đã bơm — chỉ ghi sự kiện, không bù).
+// false nếu không đủ dữ liệu để suy giá (last18 không có lít, hoặc gapMl = 0).
+bool buildGapTxn(uint32_t gapMl, const PumpTxn& last18, PumpTxn& gap);
+// JSON gửi backend cho giao dịch bù — cùng field như buildTxnJson + "gapFill":true và ảnh chụp lần "đang bơm"
+// cuối (last18) làm metadata. Backend HIỆN CHƯA đọc/lưu riêng 2 field thêm này (bị bỏ qua, không gây lỗi —
+// forward-compatible); muốn hiện trên UI/DB cần một migration backend riêng, CHƯA làm ở đợt này.
+size_t buildGapTxnJson(char* out, size_t len, const char* stationCode, uint8_t dispenser, uint32_t seq,
+                       const char* fuelName, uint32_t unitPrice, const PumpTxn& gap, const PumpTxn& last18,
+                       const char* finishedIso);
 
 // ---------- Bản ghi bền mỗi trụ trên SD (/SEQ/PxxA|B.TXT) ----------
 struct PumpRecord {

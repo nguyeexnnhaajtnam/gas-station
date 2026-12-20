@@ -42,22 +42,35 @@ static bool parseDigits(const char* p, uint8_t n, uint32_t& out) {
   return true;
 }
 
+// tien/lit: 8 ký tự, hàng đơn vị đứng TRƯỚC (little-endian); ':' = vị trí trống (không có chữ số ở đó, KHÔNG
+// phải "chữ số 0"). Bất kỳ ký tự nào khác '0'-'9'/':' (vd ';' khi trụ xoá giao dịch giữa chừng, §14 mục 5c/5e)
+// -> khung không có số hợp lệ, trả về false để parseTxn bỏ qua cả lần đọc (không suy ra số từ khung đó).
+static bool decode8(const char* p, uint32_t& out) {
+  out = 0;
+  uint32_t scale = 1;
+  for (uint8_t i = 0; i < 8; i++) {
+    char c = p[i];
+    if (c == ':') { /* vị trí trống: không cộng gì, vẫn hợp lệ */ }
+    else if (c >= '0' && c <= '9') out += (uint32_t)(c - '0') * scale;
+    else return false;
+    scale *= 10;
+  }
+  return true;
+}
+
 bool parseTxn(const char* p, uint8_t len, PumpTxn& t) {
   if (len < TXN_MIN_LEN) return false;
-  if (!parseDigits(p + TXN_AMOUNT_OFF, TXN_AMOUNT_LEN, t.amount)) return false;
-  if (!parseDigits(p + TXN_VOLUME_OFF, TXN_VOLUME_LEN, t.volumeRaw)) return false;
-  char d = p[TXN_DOT_OFF];
-  if (d < '0' || d > '4') return false;
-  t.decimals = d - '0';
+  if (!decode8(p + TXN_AMOUNT_OFF, t.amount)) return false;
+  if (!decode8(p + TXN_VOLUME_OFF, t.volumeRaw)) return false;
+  t.decimals = TXN_VOLUME_DECIMALS;
   memcpy(t.status, p + TXN_STATUS_OFF, TXN_STATUS_LEN);
   t.status[TXN_STATUS_LEN] = 0;
-  t.done = strcmp(t.status, TXN_STATUS_DONE) == 0;
-  memcpy(t.time, p + TXN_TIME_OFF, TXN_TIME_LEN);
-  t.time[TXN_TIME_LEN] = 0;
+  if (t.status[0] < '0' || t.status[0] > '9' || t.status[1] < '0' || t.status[1] > '9') return false;
+  t.done = t.status[1] == TXN_STATUS_DONE;
+  // fp CHỈ dựa trên tiền+lít — bỏ qua trạng thái: evaluateReading() cần so được "cùng lần bơm, khác trạng thái"
+  // (đang bơm -> xong vẫn phải cùng fp) với "khác lần bơm" (đổi tiền hoặc lít).
   uint32_t h = fnv1a(p + TXN_AMOUNT_OFF, TXN_AMOUNT_LEN);
-  h = fnv1a(p + TXN_VOLUME_OFF, TXN_VOLUME_LEN, h);
-  h = fnv1a(p + TXN_DOT_OFF, 1, h);
-  t.fp = fnv1a(p + TXN_TIME_OFF, TXN_TIME_LEN, h);
+  t.fp = fnv1a(p + TXN_VOLUME_OFF, TXN_VOLUME_LEN, h);
   return true;
 }
 
@@ -83,4 +96,18 @@ void formatScaled(uint32_t raw, uint8_t decimals, char* out, size_t len) {
   for (int8_t i = decimals - 1; i >= 0; i--) { frac[i] = '0' + f % 10; f /= 10; }
   frac[decimals] = 0;
   snprintf_P(out, len, PSTR("%lu.%s"), (unsigned long)(raw / div), frac);
+}
+
+char ackDigitFor(const PumpTxn& t) {
+  char c = t.status[1];
+  if (c == TXN_STATUS_DONE || c == TXN_STATUS_NOZZLE_UP || c == TXN_STATUS_PRICE_CHANGED) return c;
+  return QUERY_ACK_DEFAULT;
+}
+
+bool peekStatus(const char* p, uint8_t len, char* out) {
+  if (len < TXN_STATUS_OFF + TXN_STATUS_LEN) return false;
+  char a = p[TXN_STATUS_OFF], b = p[TXN_STATUS_OFF + 1];
+  if (a < '0' || a > '9' || b < '0' || b > '9') return false;
+  out[0] = a; out[1] = b; out[2] = 0;
+  return true;
 }

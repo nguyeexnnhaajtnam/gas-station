@@ -28,22 +28,31 @@ static int g_count = 0;
 static void register_test(const char* name, TestFn fn) { g_tests[g_count].name = name; g_tests[g_count].fn = fn; g_count++; }
 
 // ---------- helpers ----------
-// payload lệnh 3: tien[8] lit[8] dauCham[1] trangThai[1] thoiGian[12] (+ phần thừa tuỳ chọn)
-static char g_payload[80];
-static const char* txnPayload(const char* amount8, const char* volume8, char dot, char status, const char* time12,
-                              const char* extra = "") {
-  snprintf(g_payload, sizeof g_payload, "%s%s%c%c%s%s", amount8, volume8, dot, status, time12, extra);
+// payload lệnh 3 THẬT (bắt gói 2026-12-19, CLAUDE.md §14), ĐÃ bỏ địa chỉ (PumpBus tự bỏ, xem rs485_pump.h):
+//   tien[8] lit[8] trangThai[2]   — tien/lit đảo ngược (hàng đơn vị trước), ':' = vị trí trống.
+// KHÔNG còn dauCham/thoiGian như giả thuyết cũ (source 2022 Slave_ESP — giao thức đó không chạy qua RS485).
+static void encode8(uint32_t value, char* out) {   // nghịch đảo của decode8() trong pump_protocol.cpp
+  for (uint8_t i = 0; i < 8; i++) { out[i] = value == 0 ? ':' : (char)('0' + value % 10); if (value) value /= 10; }
+}
+static char g_payload[32];
+static const char* txnPayload(uint32_t amount, uint32_t vol, const char* status2, const char* extra = "") {
+  char a[9], v[9];
+  encode8(amount, a); a[8] = 0;
+  encode8(vol, v); v[8] = 0;
+  snprintf(g_payload, sizeof g_payload, "%s%s%s%s", a, v, status2, extra);
+  return g_payload;
+}
+// Chuỗi 8 ký tự thô (không qua encode8) — để test decode8 từ chối ký tự lạ (vd ';' khi trụ xoá giao dịch giữa chừng).
+static const char* txnPayloadRaw(const char* amount8, const char* volume8, const char* status2) {
+  snprintf(g_payload, sizeof g_payload, "%s%s%s", amount8, volume8, status2);
   return g_payload;
 }
 
 static bool parse(const char* p, PumpTxn& t) { return parseTxn(p, (uint8_t)strlen(p), t); }
 
-static PumpTxn txn(uint32_t amount, bool done, const char* time12 = "041226203000", uint32_t vol = 5581) {
-  char a[9], v[9];
-  snprintf(a, sizeof a, "%08lu", (unsigned long)amount);
-  snprintf(v, sizeof v, "%08lu", (unsigned long)vol);
+static PumpTxn txn(uint32_t amount, bool done, uint32_t vol = 581) {
   PumpTxn t{};
-  parse(txnPayload(a, v, '3', done ? '1' : '0', time12), t);
+  parse(txnPayload(amount, vol, done ? "02" : "08"), t);
   return t;
 }
 
@@ -61,9 +70,9 @@ static FrameReader::Feed feedAll(FrameReader& r, const char* bytes) {
 // =====================================================================
 TEST(frame_valid_and_garbage_around) {
   FrameReader r; r.reset();
-  CHECK(feedAll(r, "xx\r\n<0012000000005581" "31" "041226203000>") == FrameReader::Feed::Frame);
-  CHECK_STR(r.data(), "0012000000005581" "31" "041226203000");
-  CHECK_EQ(r.length(), 30);
+  CHECK(feedAll(r, "xx\r\n<1" "0012000:" "0000558:" "08>") == FrameReader::Feed::Frame);
+  CHECK_STR(r.data(), "1" "0012000:" "0000558:" "08");
+  CHECK_EQ(r.length(), 19);   // addr[1] + tien[8] + lit[8] + trangThai[2]
 }
 
 TEST(frame_restart_on_second_open_bracket) {
@@ -100,35 +109,46 @@ TEST(frame_empty) {
 }
 
 TEST(parse_txn_fields) {
+  // Đối chiếu trực tiếp với gói thật bắt được 2026-12-19 (CLAUDE.md §14 mục 3): <15613161:8976::::20>, bỏ addr
+  // '1' còn "5613161:8976::::20" -> tiền 1.613.165đ, 67,98 L, trạng thái "20" (chưa xong, đang hiện lại số cũ).
   PumpTxn t{};
-  CHECK(parse(txnPayload("00120000", "00005581", '3', '1', "041226203000"), t));
-  CHECK_EQ(t.amount, 120000u);
-  CHECK_EQ(t.volumeRaw, 5581u);
-  CHECK_EQ(t.decimals, 3);
-  CHECK_STR(t.status, "1");
-  CHECK(t.done);
-  CHECK_STR(t.time, "041226203000");
+  CHECK(parse(txnPayloadRaw("5613161:", "8976::::", "20"), t));
+  CHECK_EQ(t.amount, 1613165u);
+  CHECK_EQ(t.volumeRaw, 6798u);
+  CHECK_EQ(t.decimals, 2);
+  CHECK_STR(t.status, "20");
+  CHECK(!t.done);   // status[1] = '0' = nghỉ, không phải '2'
 
-  CHECK(parse(txnPayload("00000000", "00000000", '0', '0', "000000000000"), t));
+  // <1331826::7462::::12> -> 628.133đ, 26,47 L, status "12" -> status[1]='2' -> CHỐT.
+  CHECK(parse(txnPayloadRaw("331826::", "7462::::", "12"), t));
+  CHECK_EQ(t.amount, 628133u);
+  CHECK_EQ(t.volumeRaw, 2647u);
+  CHECK(t.done);
+
+  // value = 0 -> cả 8 ký tự ':' ("màn hình vừa xoá về 0").
+  CHECK(parse(txnPayload(0, 0, "20"), t));
   CHECK_EQ(t.amount, 0u);
   CHECK(!t.done);
-  CHECK(parse(txnPayload("99999999", "99999999", '4', '1', "311299235959"), t));
+
+  CHECK(parse(txnPayload(99999999, 99999999, "02"), t));
   CHECK_EQ(t.amount, 99999999u);
-  CHECK_EQ(t.decimals, 4);
+  CHECK_EQ(t.volumeRaw, 99999999u);
+  CHECK(t.done);
 }
 
 TEST(parse_txn_rejects_bad_frames) {
   PumpTxn t{};
-  char ok[64];
-  strcpy(ok, txnPayload("00120000", "00005581", '3', '1', "041226203000"));
-  CHECK(!parseTxn(ok, 29, t));                                                       // thiếu 1 ký tự
+  char ok[32];
+  strcpy(ok, txnPayload(120000, 5581, "08"));
+  CHECK(!parseTxn(ok, 17, t));                                                  // thiếu 1 ký tự
   CHECK(!parse("", t));
-  CHECK(!parse(txnPayload("0012O000", "00005581", '3', '1', "041226203000"), t));    // chữ O thay số 0
-  CHECK(!parse(txnPayload("00120000", "0000558 ", '3', '1', "041226203000"), t));    // khoảng trắng
-  CHECK(!parse(txnPayload("-0120000", "00005581", '3', '1', "041226203000"), t));
-  CHECK(!parse(txnPayload("00120000", "00005581", '5', '1', "041226203000"), t));    // dauCham ngoài 0..4
-  CHECK(!parse(txnPayload("00120000", "00005581", 'x', '1', "041226203000"), t));
-  CHECK(parse(txnPayload("00120000", "00005581", '3', '1', "041226203000", "EXTRA"), t));   // dài hơn: phần thừa bị bỏ qua (khung nhận được giới hạn PUMP_FRAME_MAX)
+  CHECK(!parse(txnPayloadRaw("0012O00:", "0000558:", "08"), t));                // chữ O thay số 0
+  CHECK(!parse(txnPayloadRaw("0012000:", "000055 :", "08"), t));                // khoảng trắng
+  CHECK(!parse(txnPayloadRaw("0012000:", "0000558:", "x8"), t));                // status[0] không phải số
+  CHECK(!parse(txnPayloadRaw("0012000:", "0000558:", "8x"), t));                // status[1] không phải số
+  // ';' (trụ xoá giao dịch giữa chừng, §14 mục 5c/5e) -> "không có số hợp lệ", KHÔNG suy ra số từ khung đó.
+  CHECK(!parse(txnPayloadRaw(";;;;;;;;", ";;;;;;;;", "12"), t));
+  CHECK(parse(txnPayload(120000, 5581, "08", "EXTRA"), t));   // dài hơn: phần thừa bị bỏ qua (PUMP_FRAME_MAX giới hạn ở tầng FrameReader)
 }
 
 TEST(parse_price) {
@@ -141,17 +161,22 @@ TEST(parse_price) {
 }
 
 TEST(address_format) {
+  // [Verified §14]: PUMP_ADDR_WIDTH mặc định 1 (không đệm 0); addr >= 10 vẫn phải ra 2 chữ số (đối xứng với
+  // chiều hỏi, vì cách đánh địa chỉ >= 10 của trụ thật vẫn là [Unknown] — formatAddr tự chuyển, xem pump_protocol.h).
   char out[3] = {0};
-  CHECK_EQ(formatAddr(1, out), 2); out[2] = 0; CHECK_STR(out, "01");
+  CHECK_EQ(formatAddr(1, out), 1); out[1] = 0; CHECK_STR(out, "1");
+  CHECK_EQ(formatAddr(9, out), 1); out[1] = 0; CHECK_STR(out, "9");
   CHECK_EQ(formatAddr(16, out), 2); out[2] = 0; CHECK_STR(out, "16");
 }
 
 TEST(fingerprint_ignores_status_but_not_sale_fields) {
   PumpTxn active = txn(120000, false), done = txn(120000, true);
   CHECK_EQ(active.fp, done.fp);                                // cùng lần bơm, chỉ khác trạng thái
-  CHECK(txn(120000, true, "041226203001").fp != done.fp);      // khác giờ
   CHECK(txn(120001, true).fp != done.fp);                      // khác tiền
-  CHECK(txn(120000, true, "041226203000", 5582).fp != done.fp);
+  CHECK(txn(120000, true, 582).fp != done.fp);                 // khác lít
+  // Khung thật KHÔNG có trường giờ (khác giả thuyết cũ theo source 2022) -> 2 lần đọc CÙNG tiền+lít luôn cùng
+  // fp dù khác thời điểm. evaluateReading() chỉ cần phân biệt "giống lần chốt trước" lúc boot, không cần khoá
+  // chống trùng trong một phiên chạy liên tục (đã có trạng thái ACTIVE/DONE lo việc đó).
 }
 
 // =====================================================================
@@ -165,7 +190,7 @@ TEST(commit_only_on_active_to_done) {
   CHECK(!evaluateReading(st, true, 0, txn(120000, true)));   // vẫn xong: không chốt lại
   CHECK(!evaluateReading(st, true, 0, txn(120000, true)));
   CHECK(!evaluateReading(st, true, 0, txn(0, false)));       // lần bơm mới bắt đầu
-  CHECK(evaluateReading(st, true, 0, txn(30000, true, "041226204500")));   // lần 2: CHỐT
+  CHECK(evaluateReading(st, true, 0, txn(30000, true)));   // lần 2: CHỐT
 }
 
 TEST(no_recommit_after_reboot_same_fingerprint) {
@@ -177,7 +202,7 @@ TEST(no_recommit_after_reboot_same_fingerprint) {
 }
 
 TEST(commit_after_reboot_when_sale_finished_during_reboot) {
-  PumpTxn previous = txn(120000, true), finishedWhileDown = txn(80000, true, "041226210000");
+  PumpTxn previous = txn(120000, true), finishedWhileDown = txn(80000, true);
   uint8_t st = PUMP_ST_UNKNOWN;
   CHECK(evaluateReading(st, true, previous.fp, finishedWhileDown));
 }
@@ -289,16 +314,16 @@ TEST(volume_rounding) {
 }
 
 TEST(derive_price) {
-  CHECK_EQ(derivePrice(txn(120000, true)), 21502u);                    // Python: round(120000/5.581)
-  CHECK_EQ(derivePrice(txn(0, true, "041226203000", 0)), 0u);          // lít 0 -> 0, không chia cho 0
-  PumpTxn t = txn(20120, true, "041226203000", 1000);
+  CHECK_EQ(derivePrice(txn(120000, true, 600)), 20000u);   // 120.000đ / 6,00 L = 20.000đ/L
+  CHECK_EQ(derivePrice(txn(0, true, 0)), 0u);              // lít 0 -> 0, không chia cho 0
+  PumpTxn t = txn(20120, true, 100);                        // 20.120đ / 1,00 L
   CHECK_EQ(derivePrice(t), 20120u);
 }
 
 TEST(derive_price_overflow_is_not_garbage) {
-  // Khung hỏng/khác thường: 99.999.999 đ cho 0,0001 L -> 999.999.990.000 không vừa uint32.
+  // Khung hỏng/khác thường: 99.999.999 đ cho 0,01 L -> 999.999.990.000 không vừa uint32.
   PumpTxn t{};
-  CHECK(parse(txnPayload("99999999", "00000001", '4', '1', "041226203000"), t));
+  CHECK(parse(txnPayload(99999999, 1, "12"), t));
   uint32_t p = derivePrice(t);
   CHECK(p == 0);   // 0 = "không xác định", KHÔNG được là một số bị cắt bớt bit gửi lên server
 }
@@ -312,31 +337,27 @@ TEST(json_typical) {
                           "2026-12-04T20:30:00+07:00");
   CHECK_STR(out, "{\"stationId\":\"ST99\",\"dispenser\":\"01\",\"pumpCode\":\"412695347\","
                  "\"deviceTxId\":\"ST99-01-412695347\",\"fuelType\":\"RON 95-III\",\"unitPrice\":21500,"
-                 "\"volume\":5.581,\"amount\":120000,\"finishedAt\":\"2026-12-04T20:30:00+07:00\"}");
+                 "\"volume\":5.81,\"amount\":120000,\"finishedAt\":\"2026-12-04T20:30:00+07:00\"}");
   CHECK_EQ(n, strlen(out));
 }
 
 TEST(json_zero_amount_empty_fuel_no_clock) {
   char out[384];
   PumpTxn t{};
-  parse(txnPayload("00000000", "00000000", '3', '1', "041226203000"), t);
+  parse(txnPayload(0, 0, "00"), t);
   CHECK(buildTxnJson(out, sizeof out, "ST99", 2, 7, "", 0, t, nullptr) > 0);
   CHECK_STR(out, "{\"stationId\":\"ST99\",\"dispenser\":\"02\",\"pumpCode\":\"7\",\"deviceTxId\":\"ST99-02-7\","
-                 "\"fuelType\":\"\",\"unitPrice\":0,\"volume\":0.000,\"amount\":0,\"finishedAt\":null}");
+                 "\"fuelType\":\"\",\"unitPrice\":0,\"volume\":0.00,\"amount\":0,\"finishedAt\":null}");
 }
 
-TEST(json_rounds_volume_to_three_decimals) {
-  char out[384];
-  PumpTxn t{};
-  parse(txnPayload("00120000", "00060455", '4', '1', "041226203000"), t);
-  buildTxnJson(out, sizeof out, "ST99", 3, 1, "DO", 19850, t, nullptr);
-  CHECK(strstr(out, "\"volume\":6.046,") != nullptr);
-}
+// (Giả thuyết cũ test ở đây là dauCham 0..4 -> số lẻ thay đổi được, cần roundVolume cắt về 3 số lẻ. Khung thật
+// luôn CỐ ĐỊNH 2 số lẻ [Verified §14] nên đường này không còn xảy ra với dữ liệu thật; roundVolume()/formatScaled()
+// vẫn được test trực tiếp ở "volume_rounding" phía trên — giữ hàm tổng quát để không phải sửa lại JSON builder.)
 
 TEST(json_worst_case_fits_and_overflow_is_safe) {
   char out[384];
   PumpTxn t{};
-  parse(txnPayload("99999999", "99999999", '3', '1', "311299235959"), t);
+  parse(txnPayload(99999999, 99999999, "28"), t);
   size_t n = buildTxnJson(out, sizeof out, "ABCDEFGHIJKLMNOP", 16, 4294967295u, "ABCDEFGHIJKLMNOPQRSTUVW",
                           99999, t, "2099-12-31T23:59:59+07:00");
   CHECK(n > 0 && n < sizeof out);
@@ -371,7 +392,7 @@ TEST(http_header_content_length_matches_real_body) {
   char expect[40];
   snprintf(expect, sizeof expect, "Content-Length: %u\r\n", (unsigned)len);
   CHECK(strstr(h, expect) != nullptr);
-  CHECK_EQ(len, (size_t)207);   // khớp replay_ingest.sh (body=207B)
+  CHECK_EQ(len, (size_t)206);   // khớp replay_ingest.sh (body=206B) — "5.81" ngắn hơn "5.581" cũ 1 ký tự
 }
 
 TEST(http_header_worst_case_and_overflow) {
@@ -414,10 +435,12 @@ static PumpTxn saleMl(uint32_t volRaw, uint8_t decimals) {
   return t;
 }
 
-// Cửa sổ index 7, mốc 123.456,78 L, 2 giao dịch 5,581 L + 6,45 L = 12.031 mL
+// Cửa sổ index 7, mốc 123.456,780 L, 2 giao dịch 5,581 L + 6,45 L = 12.031 mL.
+// [Verified §14] lệnh 7 trả thẳng mL (TOTAL_DECIMALS = 3) -> mốc viết đủ 3 số lẻ (780, không phải 78 như giả
+// thuyết cũ 0,01 L/đơn vị).
 static ReconWindow window2Sales(uint32_t fromSec = 0) {
   ReconWindow w{};
-  reconOpen(w, 7, 12345678, 0, fromSec, false);
+  reconOpen(w, 7, 123456780, 0, fromSec, false);
   reconAddSale(w, saleMl(5581, 3));
   reconAddSale(w, saleMl(645, 2));
   return w;
@@ -431,10 +454,12 @@ TEST(volume_to_ml) {
 }
 
 TEST(ml_to_total_units_and_wrap_subtract) {
-  CHECK_EQ(mlToTotalUnits(5581), 558u);      // TOTAL_DECIMALS 2: 558,1 -> 558
-  CHECK_EQ(mlToTotalUnits(5585), 559u);      // 558,5 -> 559
+  // TOTAL_DECIMALS = 3 [Verified §14]: đơn vị tổng CHÍNH LÀ mL -> mlToTotalUnits là phép đồng nhất (không còn
+  // làm tròn /10 như giả thuyết cũ TOTAL_DECIMALS=2).
+  CHECK_EQ(mlToTotalUnits(5581), 5581u);
+  CHECK_EQ(mlToTotalUnits(5585), 5585u);
   CHECK_EQ(totalMinus(100, 30), 70u);
-  CHECK_EQ(totalMinus(10, 30), 999999980u);  // quay vòng 10^9
+  CHECK_EQ(totalMinus(10, 30), 999999980u);  // quay vòng 10^9 — không phụ thuộc TOTAL_DECIMALS
 }
 
 TEST(parse_totalizer_and_counter) {
@@ -453,7 +478,7 @@ TEST(recon_ok_within_tolerance) {
   ReconWindow w = window2Sales();
   CHECK_EQ(w.recordedMl, 12031u);
   CHECK_EQ((unsigned)w.sales, 2u);
-  ReconResult r = reconcile(w, 12346881, false, 0, false);   // đồng hồ +12,03 L
+  ReconResult r = reconcile(w, 123468810, false, 0, false);   // đồng hồ +12,03 L (123.456,780 -> 123.468,810)
   CHECK(r.status == ReconStatus::Ok);
   CHECK_EQ(r.meterMl, 12030u);
   CHECK_EQ(r.diffMl, -1);
@@ -461,7 +486,7 @@ TEST(recon_ok_within_tolerance) {
 }
 
 TEST(recon_missing_keeps_positive_sign) {   // đồng hồ chạy thêm 2 L không có giao dịch -> THIẾU data
-  ReconResult r = reconcile(window2Sales(), 12347081, false, 0, false);
+  ReconResult r = reconcile(window2Sales(), 123470810, false, 0, false);
   CHECK(r.status == ReconStatus::Missing);
   CHECK_EQ(r.meterMl, 14030u);
   CHECK_EQ(r.diffMl, 1999);
@@ -469,9 +494,9 @@ TEST(recon_missing_keeps_positive_sign) {   // đồng hồ chạy thêm 2 L kh�
 
 TEST(recon_excess_keeps_negative_sign) {    // ghi nhiều hơn đồng hồ -> DƯ, khác hướng với thiếu
   ReconWindow w{};
-  reconOpen(w, 1, 1000, 0, 0, false);
+  reconOpen(w, 1, 10000, 0, 0, false);
   reconAddSale(w, saleMl(5000, 3));
-  ReconResult r = reconcile(w, 1000, false, 0, false);
+  ReconResult r = reconcile(w, 10000, false, 0, false);
   CHECK(r.status == ReconStatus::Excess);
   CHECK_EQ(r.diffMl, -5000);
 }
@@ -480,9 +505,9 @@ TEST(recon_tolerance_and_forced) {
   ReconWindow w = window2Sales();
   CHECK_EQ(reconTolerance(w, false), 40u);                                 // 30 + 2 x 5
   CHECK_EQ(reconTolerance(w, true), 290u);
-  uint32_t endPlus39 = 12345678 + 1207;                                    // 12.070 mL -> lệch +39: trong dung sai
+  uint32_t endPlus39 = 123456780 + 12070;                                  // +12.070 mL -> lệch +39: trong dung sai
   CHECK(reconcile(w, endPlus39, false, 0, false).status == ReconStatus::Ok);
-  uint32_t endPlus49 = 12345678 + 1208;                                    // 12.080 mL -> lệch +49 > 40
+  uint32_t endPlus49 = 123456780 + 12080;                                  // +12.080 mL -> lệch +49 > 40
   CHECK(reconcile(w, endPlus49, false, 0, false).status == ReconStatus::Missing);
   ReconResult forced = reconcile(w, endPlus49, false, 0, true);            // đóng cưỡng bức: dung sai 290
   CHECK(forced.status == ReconStatus::Ok);
@@ -494,29 +519,30 @@ TEST(recon_tolerance_and_forced) {
 TEST(recon_downtime_gap_after_reboot) {
   ReconWindow w = window2Sales();
   w.afterReboot = true;                                                    // khôi phục từ SD lúc boot
-  ReconResult r = reconcile(w, 12347081, false, 0, false);
+  ReconResult r = reconcile(w, 123470810, false, 0, false);
   CHECK(r.status == ReconStatus::DowntimeGap);
   CHECK_EQ(r.diffMl, 1999);
-  CHECK(reconcile(w, 12346881, false, 0, false).status == ReconStatus::Ok);   // khớp thì không báo giả
-  reconOpen(w, 8, 12346881, 0, 0, false);
+  CHECK(reconcile(w, 123468810, false, 0, false).status == ReconStatus::Ok);   // khớp thì không báo giả
+  reconOpen(w, 8, 123468810, 0, 0, false);
   CHECK(!w.afterReboot);                                                   // cửa sổ mới không còn cờ reboot
 }
 
 TEST(recon_idle_window_is_ok) {
   ReconWindow w{};
-  reconOpen(w, 1, 1000, 0, 0, false);
-  ReconResult r = reconcile(w, 1000, false, 0, false);
+  reconOpen(w, 1, 10000, 0, 0, false);
+  ReconResult r = reconcile(w, 10000, false, 0, false);
   CHECK(r.status == ReconStatus::Ok);
   CHECK_EQ(r.meterMl, 0u);
 }
 
 TEST(recon_rollover_and_reset) {
+  // Biên 9 chữ số (10^9) là giới hạn ĐỘ RỘNG trường (TOTAL_LEN), không phụ thuộc TOTAL_DECIMALS -> không nhân 10.
   ReconWindow w{};
   reconOpen(w, 1, 999999900, 0, 0, false);
-  reconAddSale(w, saleMl(1500, 3));
-  ReconResult r = reconcile(w, 50, false, 0, false);       // quay vòng qua 10^9
+  reconAddSale(w, saleMl(150, 3));           // 150 mL, khớp đúng delta quay vòng bên dưới (TOTAL_DECIMALS=3: 1:1 mL)
+  ReconResult r = reconcile(w, 50, false, 0, false);       // quay vòng qua 10^9: (10^9 - 999999900) + 50 = 150
   CHECK(r.status == ReconStatus::Ok);
-  CHECK_EQ(r.meterMl, 1500u);
+  CHECK_EQ(r.meterMl, 150u);
   reconOpen(w, 2, 500000, 0, 0, false);
   r = reconcile(w, 100, false, 0, false);                  // tụt giữa chừng -> reset (tổng ca?)
   CHECK(r.status == ReconStatus::Reset);
@@ -528,12 +554,13 @@ TEST(recon_counter_direction) {
   reconOpen(w, 1, 1000, 10, 0, false);
   reconAddSale(w, saleMl(1000, 3));
   reconAddSale(w, saleMl(1000, 3));
-  ReconResult r = reconcile(w, 1200, true, 13, false);     // lít khớp nhưng trụ đếm 3 lần -> thiếu
+  // lít khớp (delta tổng = 2000 mL = đúng Σ 2 giao dịch) nhưng trụ đếm 3 lần -> THIẾU theo số đếm.
+  ReconResult r = reconcile(w, 3000, true, 13, false);
   CHECK(r.status == ReconStatus::Missing);
   CHECK_EQ(r.counterDelta, 3);
-  CHECK(reconcile(w, 1200, true, 11, false).status == ReconStatus::Excess);
-  CHECK(reconcile(w, 1200, true, 12, false).status == ReconStatus::Ok);
-  CHECK(reconcile(w, 1200, true, 5, false).status == ReconStatus::Reset);
+  CHECK(reconcile(w, 3000, true, 11, false).status == ReconStatus::Excess);
+  CHECK(reconcile(w, 3000, true, 12, false).status == ReconStatus::Ok);
+  CHECK(reconcile(w, 3000, true, 5, false).status == ReconStatus::Reset);
 }
 
 TEST(recon_sale_before_window_opens_is_ignored) {
@@ -572,15 +599,15 @@ TEST(seconds_roundtrip) {
 
 TEST(recon_json_format) {
   ReconWindow w = window2Sales(849729600);                 // mở 2026-12-04 20:00
-  ReconResult r = reconcile(w, 12347081, false, 0, false);
+  ReconResult r = reconcile(w, 123470810, false, 0, false);
   char out[448];
   size_t n = buildReconJson(out, sizeof out, "ST01", 1, w, r, 849730500);   // đóng 20:15
   CHECK_STR(out, "{\"stationId\":\"ST01\",\"dispenser\":\"01\",\"reconId\":\"ST01-01-W7\",\"windowIndex\":7,"
-                 "\"status\":\"MISSING\",\"totalStart\":12345678,\"totalEnd\":12347081,\"totalDecimals\":2,"
+                 "\"status\":\"MISSING\",\"totalStart\":123456780,\"totalEnd\":123470810,\"totalDecimals\":3,"
                  "\"meterMl\":14030,\"recordedMl\":12031,\"diffMl\":1999,\"sales\":2,\"counterDelta\":null,"
                  "\"afterReboot\":false,\"forced\":false,"
                  "\"from\":\"2026-12-04T20:00:00+07:00\",\"to\":\"2026-12-04T20:15:00+07:00\"}");
-  CHECK_EQ(n, (size_t)337);
+  CHECK_EQ(n, (size_t)339);
 
   ReconWindow w2{};
   reconOpen(w2, 3, 5, 0, 0, false);                        // không có RTC
@@ -593,7 +620,7 @@ TEST(recon_json_format) {
 TEST(recon_id_is_window_index_not_numbers) {   // 2 lần lệch y hệt số liệu vẫn là 2 biên bản khác nhau
   char a[448], b[448];
   ReconWindow w = window2Sales();
-  ReconResult r = reconcile(w, 12347081, false, 0, false);
+  ReconResult r = reconcile(w, 123470810, false, 0, false);
   buildReconJson(a, sizeof a, "ST01", 1, w, r, 0);
   w.index = 8;
   buildReconJson(b, sizeof b, "ST01", 1, w, r, 0);
@@ -622,19 +649,19 @@ TEST(pump_record_roundtrip) {
   r.win.afterReboot = true;                       // KHÔNG được lưu
   char line[140];
   size_t n = formatPumpRecord(line, sizeof line, r);
-  CHECK_STR(line, "123 3735928559 5 1 7 849729600 12345678 0 12031 2 2991754881\n");
-  CHECK_EQ(n, (size_t)61);
+  CHECK_STR(line, "123 3735928559 5 1 7 849729600 123456780 0 12031 2 3048547011\n");
+  CHECK_EQ(n, (size_t)62);
   PumpRecord x{};
   CHECK(parsePumpRecord(line, x));
   CHECK_EQ(x.seq, 123u); CHECK_EQ(x.fp, 0xDEADBEEFu); CHECK_EQ(x.gen, 5u);
   CHECK(x.win.open); CHECK(!x.win.forcedOpen); CHECK(!x.win.afterReboot);
-  CHECK_EQ(x.win.index, 7u); CHECK_EQ(x.win.startTotal, 12345678u);
+  CHECK_EQ(x.win.index, 7u); CHECK_EQ(x.win.startTotal, 123456780u);
   CHECK_EQ(x.win.recordedMl, 12031u); CHECK_EQ((unsigned)x.win.sales, 2u);
 }
 
 TEST(pump_record_rejects_torn_write_and_reads_old_format) {
   PumpRecord x{};
-  CHECK(!parsePumpRecord("123 3735928559 5 1 7 849729600 12345678 0 12031 2 2991754880\n", x));   // check sai
+  CHECK(!parsePumpRecord("123 3735928559 5 1 7 849729600 123456780 0 12031 2 3048547010\n", x));   // check sai
   CHECK(!parsePumpRecord("123 3735928559 5 1 7 8497", x));                                       // ghi dở
   CHECK(!parsePumpRecord("", x));
   CHECK(parsePumpRecord("42 7 2779096456\n", x));                    // firmware 0.2/0.3: chỉ seq/fp
@@ -727,8 +754,9 @@ TEST(stable_three_reads_mode) {
 TEST(txn_key_separates_readings) {
   CHECK_EQ(txnKey(txn(20000, true)), txnKey(txn(20000, true)));
   CHECK(txnKey(txn(19980, true)) != txnKey(txn(20000, true)));
-  CHECK(txnKey(txn(20000, true, "041226203000", 1007)) != txnKey(txn(20000, true, "041226203000", 1008)));
-  CHECK(txnKey(txn(20000, true, "041226203000")) != txnKey(txn(20000, true, "041226203001")));
+  CHECK(txnKey(txn(20000, true, 1007)) != txnKey(txn(20000, true, 1008)));
+  // Khung thật không có trường giờ -> không còn trường hợp "chỉ khác giờ" để phân biệt (xem
+  // fingerprint_ignores_status_but_not_sale_fields phía trên).
 }
 
 TEST(commit_flow_with_confirmation_uses_settled_amount) {
@@ -753,15 +781,91 @@ TEST(commit_flow_with_confirmation_uses_settled_amount) {
 }
 
 TEST(forced_close_total_never_dips_below_window_start) {
-  // Lỗi do test tích hợp tìm ra: đồng hồ cắt (179 đơn vị) nhưng lượng đang bơm làm tròn lên (1797 mL -> 180)
-  // -> mốc đóng thấp hơn mốc mở 1 đơn vị -> RESET giả.
-  CHECK_EQ(forcedCloseTotal(12345678u + 179u, 1797, true, 12345678u), 12345678u);
-  CHECK_EQ(forcedCloseTotal(12345678u + 500u, 1797, true, 12345678u), 12345678u + 320u);   // bình thường: chỉ trừ
-  CHECK_EQ(forcedCloseTotal(12345678u - 100u, 0, true, 12345678u), 12345678u - 100u);      // tụt 1 L: RESET thật, giữ
-  CHECK_EQ(forcedCloseTotal(500u, 1000, false, 0), 400u);                                 // chưa có cửa sổ: không kẹp
+  // TOTAL_DECIMALS = 3 [Verified §14]: mlToTotalUnits là phép đồng nhất -> không còn làm tròn /10 như giả thuyết
+  // cũ (nguồn gốc lệch 1 đơn vị trước đây). Vẫn cần kẹp về mốc mở khi sai số đọc thực tế (đồng hồ/lít đang bơm
+  // đọc ở 2 thời điểm hơi khác nhau) làm mốc đóng tụt NHẸ dưới mốc mở, để không báo RESET giả.
+  CHECK_EQ(forcedCloseTotal(12345678u + 1796u, 1797, true, 12345678u), 12345678u);          // tụt 1 mL: kẹp về mốc mở
+  CHECK_EQ(forcedCloseTotal(12345678u + 2000u, 1797, true, 12345678u), 12345678u + 203u);    // bình thường: chỉ trừ
+  CHECK_EQ(forcedCloseTotal(12345678u - 300u, 0, true, 12345678u), 12345678u - 300u);        // tụt 300 mL (> dung sai 250): RESET thật, giữ
+  CHECK_EQ(forcedCloseTotal(1500u, 1000, false, 0), 500u);                                   // chưa có cửa sổ: không kẹp
   ReconWindow w{};
   reconOpen(w, 1, 12345678u, 0, 0, false);
-  CHECK(reconcile(w, forcedCloseTotal(12345678u + 179u, 1797, true, w.startTotal), false, 0, true).status == ReconStatus::Ok);
+  CHECK(reconcile(w, forcedCloseTotal(12345678u + 1796u, 1797, true, w.startTotal), false, 0, true).status == ReconStatus::Ok);
+}
+
+// =====================================================================
+// 8. Giao dịch BÙ (lớp 2-3) + whitelist lệnh gửi — CLAUDE.md §14 mục 11.2/11.6
+// =====================================================================
+TEST(sendable_cmd_whitelist_only_read_commands) {
+  CHECK(isSendableCmd(CMD_READ_TXN));
+  CHECK(isSendableCmd(CMD_READ_PRICE));
+  CHECK(isSendableCmd(CMD_READ_TOTAL));
+  CHECK(!isSendableCmd('2'));   // ghi giá — CẤM
+  CHECK(!isSendableCmd('8'));   // ghi tổng ca — CẤM
+  CHECK(!isSendableCmd('9'));   // ghi giờ — CẤM
+  CHECK(!isSendableCmd('6'));   // chưa biết là gì — không gửi
+  CHECK(!isSendableCmd('a'));
+}
+
+TEST(peek_status_reads_even_when_amount_or_volume_wiped) {
+  char st[3];
+  // Khung hợp lệ bình thường: peekStatus khớp với status trong PumpTxn đã parse.
+  const char* ok = txnPayload(120000, 581, "02");
+  CHECK(peekStatus(ok, (uint8_t)strlen(ok), st));
+  CHECK_STR(st, "02");
+  // Khung bị xoá (';'): parseTxn từ chối cả khung, nhưng peekStatus vẫn đọc được 2 ký tự trạng thái cuối.
+  const char* wiped = txnPayloadRaw(";;;;;;;;", ";;;;;;;;", "12");
+  CHECK(peekStatus(wiped, (uint8_t)strlen(wiped), st));
+  CHECK_STR(st, "12");
+  PumpTxn t{};
+  CHECK(!parse(wiped, t));   // xác nhận parseTxn vẫn từ chối khung này
+  // Quá ngắn / trạng thái không phải số -> false.
+  CHECK(!peekStatus("123", 3, st));
+  const char* badSt = txnPayloadRaw("0012000:", "0000558:", "x8");
+  CHECK(!peekStatus(badSt, (uint8_t)strlen(badSt), st));
+}
+
+// Ảnh chụp lần "đang bơm" cuối trước khi giao dịch bị xoá — khớp đúng ví dụ thật trong capture (§14 mục 5e):
+// 835.000đ / 16,70 L, giá 50.000đ/L. gapMl = 16.705 L (từ chênh đồng hồ tổng) -> giao dịch bù ≈ 835.250đ.
+static PumpTxn last18Sample() {
+  PumpTxn t{};
+  t.amount = 835000; t.volumeRaw = 1670; t.decimals = 2;   // 16,70 L
+  t.status[0] = '0'; t.status[1] = TXN_STATUS_PUMPING; t.status[2] = 0;
+  t.done = false;
+  return t;
+}
+
+TEST(build_gap_txn_matches_real_capture_example) {
+  PumpTxn last18 = last18Sample();
+  CHECK_EQ(derivePrice(last18), 50000u);
+  PumpTxn gap;
+  CHECK(buildGapTxn(16705, last18, gap));
+  CHECK_EQ(gap.volumeRaw, 1671u);     // 16.705 L làm tròn nửa lên ở 2 số lẻ -> 16,71
+  CHECK_EQ(gap.decimals, 2u);
+  CHECK_EQ(gap.amount, 835250u);      // 16.705 L x 50.000đ = 835.250đ — khớp §14 mục 5e
+  CHECK(gap.done);
+  CHECK_STR(gap.status, "02");
+}
+
+TEST(build_gap_txn_rejects_when_no_usable_data) {
+  PumpTxn gap;
+  CHECK(!buildGapTxn(0, last18Sample(), gap));         // không thiếu gì -> không bù
+  PumpTxn noVolume{};
+  noVolume.amount = 100000; noVolume.volumeRaw = 0; noVolume.decimals = 2;
+  CHECK(!buildGapTxn(5000, noVolume, gap));            // last18 không có lít -> không suy được giá
+}
+
+TEST(build_gap_txn_json_has_metadata_not_separate_txn) {
+  PumpTxn last18 = last18Sample();
+  PumpTxn gap;
+  CHECK(buildGapTxn(16705, last18, gap));
+  char out[384];
+  size_t n = buildGapTxnJson(out, sizeof out, "ST01", 1, 5, "RON 95-III", derivePrice(last18), gap, last18, nullptr);
+  CHECK_STR(out, "{\"stationId\":\"ST01\",\"dispenser\":\"01\",\"pumpCode\":\"5\",\"deviceTxId\":\"ST01-01-5\","
+                 "\"fuelType\":\"RON 95-III\",\"unitPrice\":50000,\"volume\":16.71,\"amount\":835250,"
+                 "\"finishedAt\":null,\"gapFill\":true,"
+                 "\"gapMeta\":{\"lastActiveAmount\":835000,\"lastActiveVolume\":16.70}}");
+  CHECK_EQ(n, strlen(out));
 }
 
 TEST(rtc_parse_rejects_out_of_range_fields_before_narrowing) {

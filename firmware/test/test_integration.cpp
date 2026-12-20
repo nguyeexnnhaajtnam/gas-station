@@ -138,7 +138,8 @@ TEST(normal_sale_saved_to_sd_first_then_sent_once) {
   std::string body;
   CHECK(fake::sdReadFile("/Q/" + (q.empty() ? std::string("x") : q[0]), body));
   CHECK_EQ(fake::jsonField(body, "amount"), std::string("129000"));
-  CHECK_EQ(fake::jsonField(body, "volume"), std::string("6.450"));
+  CHECK_EQ(fake::jsonField(body, "volume"), std::string("6.45"));   // khung thật chỉ có 2 số lẻ (CLAUDE.md §14);
+                                                                     // backend tự chuẩn hoá về 3 số lẻ phía server
   CHECK_EQ(fake::jsonField(body, "unitPrice"), std::string("20000"));
   CHECK_EQ(fake::jsonField(body, "deviceTxId").rfind("ST01-01-", 0), (size_t)0);
   CHECK(fake::jsonField(body, "finishedAt").find("+07:00") != std::string::npos);   // giờ từ DS1307 giả
@@ -221,9 +222,8 @@ TEST(missed_sale_between_polls_reported_as_missing) {
     CHECK_EQ(fake::jsonField(miss[0], "recordedMl"), std::string("5000"));
     CHECK_EQ(fake::jsonField(miss[0], "meterMl"), std::string("7000"));
     CHECK_EQ(fake::jsonField(miss[0], "sales"), std::string("1"));
-#if PUMP_HAS_COUNTER
-    CHECK_EQ(fake::jsonField(miss[0], "counterDelta"), std::string("2"));   // số đếm trụ thấy 2 lần, ghi được 1
-#endif
+    // Không còn lệnh số đếm riêng để đối chiếu (lệnh 7 giả thuyết cũ THỰC RA là đồng hồ tổng — CLAUDE.md §14):
+    // PUMP_HAS_COUNTER giữ hạ tầng nhưng không còn ứng viên lệnh nào để bật, nên không test counterDelta ở đây nữa.
   }
   CHECK_EQ(reconWith("MISSING", "02").size(), (size_t)0);   // trụ không lỡ thì không báo
   CHECK(fake::logCount("!!! tru 01: MISSING") >= 1);
@@ -301,7 +301,7 @@ TEST(torn_record_is_ignored_and_rebaselined) {
 
 TEST(torn_newest_slot_falls_back_to_older_record) {
   freshCard();
-  uint32_t total = fake::pump(1).totalMl / 10;
+  uint32_t total = fake::pump(1).totalMl;   // lệnh 7 trả thẳng mL — không còn chia 10 như giả thuyết cũ
   fake::sdWriteFile("/SEQ/P01A.TXT", recordLine(10, 4, total));           // bản cũ hơn, còn tốt
   fake::sdWriteFile("/SEQ/P01B.TXT", corrupt(recordLine(11, 5, total)));  // bản mới nhất ghi dở
   boot();
@@ -313,6 +313,66 @@ TEST(torn_newest_slot_falls_back_to_older_record) {
   CHECK_EQ(tx.size(), (size_t)1);
   if (!tx.empty()) CHECK_EQ(seqOf(tx[0].txid), (uint32_t)11);           // tiếp từ bản A
   CHECK_EQ(reconNotOk(), (size_t)0);               // cửa sổ khôi phục đóng khớp (lít đã nằm trong Σ)
+}
+
+// Mã hoá 1 trường 8 ký tự kiểu lệnh 3 thật (đảo ngược, ':' = trống) — dùng để dựng gói kịch bản cho test dưới.
+static std::string encode8(uint32_t value) {
+  std::string out(8, ':');
+  for (uint8_t i = 0; i < 8 && value; i++) { out[i] = (char)('0' + value % 10); value /= 10; }
+  return out;
+}
+static std::string rawTxn(uint32_t amount, uint32_t volRaw, const char* status2) {
+  return "1" + encode8(amount) + encode8(volRaw) + status2;
+}
+// Giao dịch vừa bị xoá: tiền/lít toàn ';' (§14 mục 5c/5e) — không suy ra số nào được, chỉ còn 2 ký tự trạng thái.
+static std::string wipedTxn(const char* status2) {
+  return "1" + std::string(16, ';') + status2;
+}
+
+// Replay kịch bản capture_20261219_162013.txt (CLAUDE.md §14 mục 8/14.8): bơm 2 lần liền tay, lần 1 (835.000đ /
+// 16,70 L, giá 50.000đ/L) bị xoá (';') trước khi master kịp đọc số cuối — chỉ còn ảnh chụp lúc status vẫn "x8"
+// (835.000/16,70, đúng hiện tượng thật "vẫn mang trạng thái 18" dù là số cuối). Dùng chênh đồng hồ tổng bù NGAY
+// (không đợi 15 phút): kỳ vọng 16,705 L (đúng số đo thật trong capture, lệch rất nhỏ so với ảnh chụp 16,70 vì
+// đồng hồ tổng có độ phân giải 1 mL còn màn hình lệnh 3 chỉ có 2 số lẻ). Lần 2 không bị ảnh hưởng: 590.000đ/11,80L.
+TEST(replay_capture_20261219_double_sale_with_wiped_first_txn) {
+  freshCard();
+  fake::pump(1).price = 50000;
+  fake::sdWriteFile("/SEQ/P01A.TXT", recordLine(0, 1, 100000));   // cửa sổ đã mở, mốc 100.000 mL, chưa giao dịch nào
+  fake::pump(1).totalMl = 100000 + 16705;                          // đồng hồ tổng đã chạy qua đúng lần 1 bị lỡ
+  // Soạn sẵn kịch bản TRƯỚC khi boot: nếu để model mặc định trả lời dù chỉ 1 lần (mặc định active=false => status
+  // "...2" tiền 0), afterTxn() sẽ thấy pump rảnh ngay vòng đầu (reconAt đã lùi lịch ở begin()) và tự đóng cửa sổ
+  // thành DOWNTIME_GAP trước khi kịch bản bên dưới kịp chạy — không phải điều test này muốn tái hiện.
+  // Lần đọc cuối còn thấy được của lần 1: status "18" (flip=1, đang bơm) — ảnh chụp này phải được nhớ làm last18.
+  fake::pump(1).script['3'].push_back(rawTxn(835000, 1670, "18"));
+  // Lần đọc kế tiếp: giao dịch đã bị xoá, trạng thái "12" (flip=1, status[1]='2' = xong) nhưng tiền/lít toàn ';'.
+  fake::pump(1).script['3'].push_back(wipedTxn("12"));
+  boot();
+  run(3000);   // đủ vài vòng quét để tiêu thụ cả 2 gói kịch bản + GapCheck đọc đồng hồ tổng
+
+  auto gapTx = txPosts();
+  CHECK_EQ(gapTx.size(), (size_t)1);
+  if (!gapTx.empty()) {
+    CHECK_EQ(fake::jsonField(gapTx[0].body, "amount"), std::string("835250"));    // 16,705 L x 50.000đ
+    CHECK_EQ(fake::jsonField(gapTx[0].body, "volume"), std::string("16.71"));     // 16.705 làm tròn 2 số lẻ
+    CHECK_EQ(fake::jsonField(gapTx[0].body, "gapFill"), std::string("true"));
+    CHECK(gapTx[0].body.find("\"lastActiveAmount\":835000") != std::string::npos);
+    CHECK(gapTx[0].body.find("\"lastActiveVolume\":16.70") != std::string::npos);   // metadata = ảnh chụp 18 cuối
+  }
+  CHECK_EQ(poller::gapFillTxnCount(), (uint32_t)1);
+  CHECK(fake::logCount("giao dich bi xoa") >= 1);
+
+  // Lần 2: bơm thật, không script — đi qua đường bình thường, không bị ảnh hưởng bởi lần 1.
+  sale(1, 11800);   // 11,80 L x 50.000đ = 590.000đ
+  run(2000);
+
+  auto all = txPosts();
+  CHECK_EQ(all.size(), (size_t)2);
+  if (all.size() == 2) {
+    CHECK_EQ(fake::jsonField(all[1].body, "amount"), std::string("590000"));
+    CHECK_EQ(fake::jsonField(all[1].body, "volume"), std::string("11.80"));
+    CHECK(fake::jsonField(all[1].body, "gapFill").empty());   // giao dịch thường, không có cờ gapFill
+  }
+  CHECK_EQ(reconNotOk(), (size_t)0);   // đã bù đúng -> cửa sổ không còn lệch gì thêm
 }
 
 // ==================================================================== 5. mất mạng
@@ -342,7 +402,7 @@ TEST(busy_pump_forces_close_and_carries_in_progress_volume) {
   run(3000);
   PumpRecord before = record(1);
   CHECK(before.win.open);
-  uint32_t t0 = fake::pump(1).totalMl / 10;        // đồng hồ tổng trước lần bơm dài
+  uint32_t t0 = fake::pump(1).totalMl;             // đồng hồ tổng trước lần bơm dài (lệnh 7 trả thẳng mL)
   fake::pump(1).rateMlPerS = 1;                    // bơm rất chậm: trụ bận liên tục > 30 phút
   fake::pump(1).start();
   run(RECON_INTERVAL_MS + RECON_MAX_EXTENSION_MS + 10000);
@@ -367,7 +427,8 @@ TEST(unsettled_reading_commits_settled_amount) {
   fake::pump(1).start();
   run(1500);
   fake::pump(1).finishWith(1000);                  // 20.000 đ
-  fake::pump(1).script['3'].push_back(std::string("00019980") + "00000999" + "31" + fake::pump(1).doneTime);  // số chưa chốt
+  // Số chưa chốt (19.980 đ thay vì 20.000): addr "1" + tien 08991::: (đảo, 19980) + lit 999::::: (đảo, 9,99L) + trạng thái "02".
+  fake::pump(1).script['3'].push_back(std::string("1") + "08991:::" + "999:::::" + "02");
   run(5000);
   auto tx = txPosts();
   CHECK_EQ(tx.size(), (size_t)1);

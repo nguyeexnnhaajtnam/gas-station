@@ -6,7 +6,7 @@
 | `pump_sim/` | Chip-trụ giả (Arduino + MAX485) để test trên bàn. |
 | `sdcard-sample/` | File mẫu chép vào thẻ SD. |
 
-Bối cảnh và các quyết định: `CLAUDE.md` (§4 giao thức, §7b, §10).
+Bối cảnh và các quyết định: `CLAUDE.md` (§4/§14 giao thức — §14 là kết quả bắt gói thật 2026-12-19, §7b, §10).
 
 ## Module
 
@@ -59,7 +59,9 @@ Cách nhanh trong repo này: arduino-cli 1.6.0 + core AVR 1.8.8 + Ethernet 2.0.2
 ```
 ./firmware/build.sh dev | seengate | sim        # file hex nằm trong .tmp/build-<tên>/
 ```
-Lần build cuối (2026-12-04, v0.2.0): flash 46 KB/248 KB, RAM toàn cục 3552/8192 byte, không có cảnh báo trong code của mình.
+Lần build cuối (2026-12-20, v0.7.0, `arduino-cli compile -b arduino:avr:mega:cpu=atmega2560 --warnings all`):
+flash 59.634 B / 253.952 B (23%), RAM toàn cục 4.755 B / 8.192 B (58%) — cả 2 biến thể dev và SEENGATE thật
+(F_CPU 14,7456 MHz). Không cảnh báo trong code của mình; không dùng `String` ở đâu trong `firmware/seengate/`.
 
 Build thủ công. Thư viện: `Ethernet` (≥2.0, tự nhận W5500), `SD`, `SPI`, `Wire`. Tất cả đều có sẵn trong Arduino IDE.
 
@@ -170,7 +172,7 @@ Firmware không bao giờ im lặng khi số liệu không khớp.
 
 Mỗi trụ có một cửa sổ đối soát:
 
-- **Mở:** lúc trụ rảnh, MASTER đọc đồng hồ tổng (lệnh 6) làm mốc.
+- **Mở:** lúc trụ rảnh, MASTER đọc đồng hồ tổng (lệnh 7 — [Verified] CLAUDE.md §14, không phải lệnh 6 như giả thuyết cũ) làm mốc.
 - **Trong cửa sổ:** cộng dồn số lít mọi giao dịch chốt được.
 - **Đóng:** sau `RECON_INTERVAL_MS` (15 phút), lại lúc trụ rảnh, đọc đồng hồ tổng lần nữa rồi so sánh.
 
@@ -181,7 +183,7 @@ Mỗi trụ có một cửa sổ đối soát:
 | `MISSING` | Đồng hồ chạy nhiều hơn số lít đã ghi: **thiếu giao dịch, nghi mất tiền**. Gấp nhất. |
 | `DOWNTIME_GAP` | Giống `MISSING`, nhưng cửa sổ vắt qua lúc MASTER tắt. |
 | `EXCESS` | Ghi nhiều hơn đồng hồ (đếm dư). |
-| `RESET` | Đồng hồ tụt. Có thể lệnh 6 thực ra là tổng ca. Hiện chỉ là cách xử lý tạm, xem CLAUDE.md §7b mục 5. |
+| `RESET` | Đồng hồ tụt, KHÔNG tạo giao dịch bù. Tụt < 1 L (`RECON_MINOR_DROP_ML`) = bình thường sau mất điện trụ (đồng hồ chỉ lưu lít chẵn, CLAUDE.md §14 mục 9) — log nhẹ. Tụt ≥ 1 L = RESET thật, log `!!!` rõ ràng hơn; nguyên nhân gốc (tổng ca bị reset? lỗi khác?) vẫn [Unknown], xem §14 mục 11. |
 | `OK` | Khớp trong dung sai `RECON_TOL_*` (`fw_logic.h`). Cứ 4 cửa sổ khớp vẫn gửi 1 biên bản `OK` làm mốc dương. |
 
 **Bền qua reboot và mất điện**
@@ -214,10 +216,30 @@ Mỗi trụ có một cửa sổ đối soát:
 - Xem biên bản: `GET /api/v1/devices/{code}/reconciliation`.
 - Đánh dấu đã xử lý: `POST /api/v1/devices/{code}/reconciliation/{id}/resolve {"note":"..."}`. Payload bị cách ly có endpoint tương tự `/quarantine/{id}/resolve`.
 
+**Lớp 2-3 — giao dịch BÙ (từ firmware 0.7.0, CLAUDE.md §14 mục 11.2/14.13)**
+
+Gặp lệnh 3 trả lời "vừa xong" (`x2`) nhưng tiền/lít toàn `;` (giao dịch vừa hiển thị bị xoá vì giao dịch mới bắt
+đầu trước khi master kịp đọc, CLAUDE.md §14 mục 8) — hoặc đồng hồ tổng vẫn lệch NGAY sau một lần chốt bình
+thường (double-miss) — firmware đọc đồng hồ tổng **NGAY**, không đợi cửa sổ 15 phút:
+
+- Giá/khối lượng tham khảo lấy từ ảnh chụp lần đọc "đang bơm" (`status[1]='8'`) gần nhất còn nhớ của trụ đó
+  (`last18`); khối lượng THẬT của giao dịch bù = chênh đồng hồ tổng (chính xác hơn, vì đồng hồ có độ phân giải
+  1 mL còn màn hình lệnh 3 chỉ có 2 số lẻ).
+- Ảnh chụp đó đi kèm làm **metadata của CHÍNH giao dịch bù** (`"gapFill":true,"gapMeta":{"lastActiveAmount":...,
+  "lastActiveVolume":...}`) — KHÔNG tạo giao dịch riêng. Backend hiện tại đọc field nào biết field đó, 2 field
+  thêm này bị bỏ qua vô hại (forward-compatible) — muốn lưu/hiện riêng cần một migration backend, CHƯA làm.
+- Cửa sổ đối soát được cộng dồn lít của giao dịch bù (như một giao dịch bình thường) nên lần đóng cửa sổ 15 phút
+  kế tiếp không báo lại đúng phần đã bù.
+- Đồng hồ tổng tụt (RESET) khi đang kiểm tra ngay sau x2: KHÔNG bù (không đủ cơ sở suy lượng đã bơm), chỉ ghi log.
+- Test minh hoạ đúng 1 kịch bản capture thật: `firmware/test/test_integration.cpp`,
+  `replay_capture_20261219_double_sale_with_wiped_first_txn`.
+
 **Chưa làm**
 
-- Lệnh 7 (số đếm) đang tắt (`PUMP_HAS_COUNTER 0`). Khi bật, số đếm tăng nhiều hơn số giao dịch đã chốt cũng tính là `MISSING`.
-- Lớp 2–3 (tính ngược lần bị lỡ) chờ số liệu capture.
+- Số đếm riêng (`PUMP_HAS_COUNTER`) đang tắt vĩnh viễn: lệnh 7 giả thuyết cũ (số đếm) THỰC RA là đồng hồ tổng
+  (CLAUDE.md §14) — hạ tầng số đếm vẫn còn (`reconcile()` biết xử lý khi có), nhưng CHƯA có ứng viên lệnh nào
+  khác để bật lên. Nếu tìm được lệnh số đếm thật: số đếm tăng nhiều hơn số giao dịch đã chốt cũng tính là `MISSING`.
+- Backend CHƯA đọc/lưu riêng `gapFill`/`gapMeta` của giao dịch bù (xem mục trên).
 - Tắt hẳn đối soát: `EXTRA="-DPUMP_HAS_TOTALIZER=0"`.
 
 ## Logic chốt giao dịch / chống trùng
@@ -225,33 +247,57 @@ Mỗi trụ có một cửa sổ đối soát:
 - Chỉ chốt khi trụ **chuyển** sang trạng thái xong (`TXN_STATUS_DONE`) và tiền > 0.
 - **Đọc-kép xác nhận (§12.2, 0.5.0).** Lần đọc "xong" đầu tiên chưa được chốt.
   - MASTER đọc lại trụ đó **ngay**, không đợi vòng sau.
-  - Chỉ chốt khi `READ_CONFIRM_COUNT` (2) lần đọc liên tiếp giống hệt nhau (tiền, lít, giờ). Chốt bằng số của lần đọc cuối.
+  - Chỉ chốt khi `READ_CONFIRM_COUNT` (2) lần đọc liên tiếp giống hệt nhau (tiền, lít). Chốt bằng số của lần đọc cuối.
   - Đây là cách chữa 19980/20000 (đọc phải số chưa chốt); quét nhanh hơn không chữa được.
   - Đọc `READ_CONFIRM_MAX_TRIES` (5) lần mà số vẫn nhảy, hoặc trụ không trả lời: **không chốt**, trả trạng thái cũ.
     Vòng quét sau thử lại từ đầu. Giao dịch không mất vì trụ vẫn hiển thị nó.
   - Đang xác nhận mà trụ đã bơm lần mới: chốt số đã thấy (dù chưa xác nhận) còn hơn mất cả giao dịch.
     Serial in `chot khong kip xac nhan`, heartbeat đếm vào `unsettled`.
-  - Đồng hồ tổng (lệnh 6) cũng đọc-kép như vậy trước khi đóng cửa sổ đối soát.
+  - Đang xác nhận mà giao dịch bị **xoá** (`;`, không phải số mới) trước khi có lần đọc nào để chốt: không còn
+    gì để xác nhận thêm — đi thẳng sang giao dịch BÙ bằng đồng hồ tổng (xem mục "Lớp 2-3" ở phần đối soát).
+  - Đồng hồ tổng (lệnh 7) cũng đọc-kép như vậy trước khi đóng cửa sổ đối soát.
     Ngoại lệ là đóng cưỡng bức lúc trụ đang bơm: đồng hồ đang chạy nên không thể khớp, phần đó đã có bù lượng đang bơm và dung sai nới.
   - Sau "xong" bao lâu số mới đứng là [cần confirm ở capture]; chỉnh 2 hằng số trên trong `fw_logic.h`.
     `READ_CONFIRM_COUNT 1` = tắt, quay về hành vi 0.4.0.
-- Lần đọc đầu sau khi khởi động: chốt nếu thấy giao dịch đã xong mà fingerprint (tiền+lít+giờ)
-  khác giao dịch đã chốt cuối cùng. Trường hợp này là trụ bơm xong đúng lúc MASTER đang khởi động lại.
-  Ở lần cài đặt đầu tiên, giao dịch cuối đang hiển thị trên trụ sẽ được gửi một lần.
+- Lần đọc đầu sau khi khởi động: chốt nếu thấy giao dịch đã xong mà fingerprint (tiền+lít — khung thật không có
+  trường giờ, CLAUDE.md §14) khác giao dịch đã chốt cuối cùng. Trường hợp này là trụ bơm xong đúng lúc MASTER
+  đang khởi động lại. Ở lần cài đặt đầu tiên, giao dịch cuối đang hiển thị trên trụ sẽ được gửi một lần.
+  Trước khi vào vòng quét này, MASTER đọc giá + đồng hồ tổng (chỉ để log) của từng trụ — xem `Phase::BootPrice`/
+  `Phase::BootTotal` trong `poller.cpp`.
+- **Ack `S<digit>` của trạng thái "xong" (`x2`) chỉ gửi SAU KHI đã ghi SD thành công** (`commit()`/
+  `commitGapFill()` trong `poller.cpp`) — tránh xác nhận với trụ rồi lỡ mất dữ liệu nếu ghi SD thất bại giữa chừng.
 - `deviceTxId = <stationCode>-<trụ 2 số>-<seq>`. seq tăng 1 mỗi giao dịch.
   Khi chưa có bộ đếm (thẻ mới hoặc thẻ bị format), seq khởi tạo bằng **số giây tính từ năm 2000 theo RTC**,
   nên luôn lớn hơn mọi seq cũ và không trùng txid đã gửi.
 - Thứ tự ghi: hàng đợi SD trước, sau đó mới lưu seq. Nếu mất điện giữa hai bước, lần sau sẽ chốt lại đúng txid đó
   và backend tự bỏ trùng.
 
-## Còn chờ capture RS485 thật (CLAUDE.md §10H)
+## Giao thức: đã chốt bằng capture thật (2026-12-19, review 2026-12-20) — CLAUDE.md §14
 
-Mọi giá trị dưới đây là giả thuyết, nằm trong khối PROTOCOL của `pump_protocol.h` (và bản sao trong `pump_sim.ino`):
-- baud, độ rộng địa chỉ (bus đã chốt là Serial1; chân DE và mức DE chốt ở flash-test);
-- offset các trường, ý nghĩa `dauCham`, giá trị và độ dài `trangThai`;
-- lệnh 6 (đồng hồ tổng: tích luỹ hay theo ca, độ phân giải `TOTAL_DECIMALS`);
-- lệnh 7 (số đếm hay tiền);
-- dung sai đối soát.
+Nghe bus RS485 trong vali demo (master gốc SEENGATE + 1 trụ thật), đối chiếu từng gói với màn hình trụ. Khối
+PROTOCOL trong `pump_protocol.h` (và bản sao trong `pump_sim.ino`) giờ là **[Verified]**, không còn giả thuyết:
+- 115200 baud 8N1 (không phải 9600); địa chỉ 1 chữ số (không đệm 0), **tối đa 8 trụ (địa chỉ 1-8)**; MỌI câu
+  hỏi có hậu tố `S<digit>`.
+- Lệnh 3 trả `addr[1] tien[8] lit[8] trangThai[2]` — tien/lit đảo ngược (đơn vị trước), `':'` = vị trí trống,
+  lít CỐ ĐỊNH 2 số lẻ. KHÔNG có `dauCham`/giờ như giả thuyết cũ (đó là bố cục của source 2022 Slave_ESP, giao
+  thức không chạy qua RS485) — tuy vậy `status[0]` đúng là CÙNG VỊ TRÍ BYTE với biến `daucham` trong source đó
+  (tên trùng, ý nghĩa KHÔNG còn trùng vì lít đã cố định 2 số lẻ).
+- Lệnh 7 = đồng hồ tổng LÍT (9 chữ số, đơn vị mL) — KHÔNG phải lệnh 6 như giả thuyết cũ. Lệnh 6 chưa thấy trong
+  log, vẫn [Unknown] hoàn toàn.
+- Lệnh 4 = giá, 5 chữ số, thứ tự bình thường.
+- **Whitelist lệnh gửi: chỉ 3/4/7.** Lệnh 2/8/9 (ghi giá/tổng ca/giờ theo source 2022) bị **CẤM TUYỆT ĐỐI** —
+  chính sách an toàn, áp dụng bất kể có xác nhận được ý nghĩa thật trên bản master mới hay không (`isSendableCmd()`
+  trong `pump_protocol.h`, chặn ở `PumpBus::request()`).
+
+**Còn mở** (xem CLAUDE.md §14 mục 11 để biết đầy đủ):
+- Trụ địa chỉ ≥ 10 (trạm > 9 trụ, nếu có) đánh địa chỉ thế nào — `formatAddr`/`PumpBus` xử lý đối xứng theo suy
+  đoán, chưa có gói thật xác nhận. "Tối đa 8 trụ" ở trên chỉ là cảnh báo mềm (`PUMP_COUNT_SOFT_MAX`), không ép cứng.
+- Ý nghĩa đầy đủ của `S<digit>` ở lệnh 4/lệnh 7 (master gửi) — firmware mới luôn gửi mặc định, không mô phỏng
+  hành vi gốc ở 2 lệnh này. Riêng thao tác "đọc lệnh 7 ngay sau x9" ("Total+9") chưa có log nào bắt được; đã
+  thêm log raw khi ack chuyển sang trạng thái đặc biệt để đợt capture sau tự bắt được, không cần code riêng.
+- `status[0]` (chữ số đầu của trạng thái 2 ký tự) — tên biến đã rõ (`daucham`), GIÁ TRỊ vẫn chưa rõ nghĩa.
+- Trạng thái `x7` = nhấc vòi/xin bơm? Bảng mã trạng thái đầy đủ ngoài 0/2/7/8/9.
+- Lệnh 6 là gì; lệnh 7 có reset theo ca không; theo vòi hay gộp cả trụ.
 
 ## Kiểm tra gói tin với backend (không cần phần cứng)
 
@@ -282,16 +328,18 @@ Phần logic thuần đã tách khỏi Serial/SD/Ethernet/RTC. Firmware và test
 
 | File | Nội dung |
 |---|---|
-| `pump_protocol.*` | Khối PROTOCOL, `FrameReader` (gom khung `<...>`), `parseTxn`/`parsePrice`/`formatScaled` |
-| `fw_logic.*` | Chốt giao dịch (`evaluateReading`), seq, txid, chuẩn hoá, JSON, header HTTP, phân loại mã HTTP |
+| `pump_protocol.*` | Khối PROTOCOL, `FrameReader` (gom khung `<...>`), `parseTxn`/`parsePrice`/`formatScaled`/`peekStatus`/`isSendableCmd` |
+| `fw_logic.*` | Chốt giao dịch (`evaluateReading`), seq, txid, chuẩn hoá, JSON, giao dịch BÙ (`buildGapTxn`/`buildGapTxnJson`), header HTTP, phân loại mã HTTP |
 | `clock_time.*` | Tính toán giờ (`parse`, `secondsSince2000`, `formatIso`); phần I2C nằm ở `rtc_clock.*` |
 
 ```
 bash firmware/test/run_tests.sh                     # g++/clang++ (ASan+UBSan); Windows không có g++ -> MSVC (ASan)
 SYNTAX_ONLY_AVR=1 bash firmware/test/run_tests.sh   # chỉ kiểm cú pháp logic thuần bằng avr-g++, KHÔNG chạy test
 ```
-Runner build và chạy 3 chương trình: `test_logic`, `test_integration` (cấu hình mặc định), `test_integration_counter`
-(`PUMP_HAS_COUNTER=1`). In `TAT CA XANH` / `CO TEST DO`, exit code ≠ 0 nếu có test đỏ.
+Runner build và chạy 3 chương trình: `test_logic`, `test_integration` (cấu hình mặc định), `test_integration_de_low`
+(`PUMP_DE_TX_LEVEL=LOW`, DE đảo qua opto). In `TAT CA XANH` / `CO TEST DO`, exit code ≠ 0 nếu có test đỏ.
+(Trước 2026-12-19 có thêm biến thể `PUMP_HAS_COUNTER=1` — bỏ vì lệnh 7 giả thuyết cũ [số đếm] THỰC RA là đồng
+hồ tổng [Verified §14], không còn ứng viên lệnh nào để bật cờ này lên test cho có ý nghĩa.)
 
 ### Test tích hợp state machine (`test/test_integration.cpp` + `test/host/`)
 
@@ -305,6 +353,8 @@ Runner build và chạy 3 chương trình: `test_logic`, `test_integration` (c�
   - Backend HTTP giả, idempotent theo `deviceTxId` như backend thật. Có thể cho sập mạng (connect chặn đúng timeout rồi lỗi) hoặc mất phản hồi.
 - Mỗi test chạy một tiến trình riêng. `SEENGATE_IT_VERBOSE=1` in log Serial của firmware.
   Muốn chạy 1 test: `.tmp/firmware-test/test_integration <tên>`.
-- Không phủ (để test trên phần cứng): int 16-bit của AVR, timing/điện RS485, quirk W5500/SD/FAT, watchdog/RAM,
-  và giao thức trụ thật (trụ giả nói đúng giả thuyết trong `pump_protocol.h`).
+- Không phủ (để test trên phần cứng): int 16-bit của AVR, timing/điện RS485, quirk W5500/SD/FAT, watchdog/RAM.
+  Giao thức (`pump_protocol.h`) giờ đã [Verified] bằng capture thật (CLAUDE.md §14) — trụ giả nói đúng định dạng
+  đó — nhưng timing/điện thật và các mục còn [Unknown] (địa chỉ ≥ 10, ý nghĩa đầy đủ `S<digit>`...) vẫn chỉ kiểm
+  được trên phần cứng thật.
 Giá trị kỳ vọng (giây tính từ năm 2000, giá suy ra) được tính độc lập bằng Python, không lấy từ chính code đang test.

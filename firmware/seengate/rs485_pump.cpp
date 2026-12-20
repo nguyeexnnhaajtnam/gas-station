@@ -1,4 +1,5 @@
 #include "rs485_pump.h"
+#include "log.h"
 
 // Chân DE/RE: mặc định qua số Arduino (PIN_RS485_DE). Dự phòng: -DPUMP_DE_PORTD_BIT=n lái thẳng bit n của PORTD
 // (cho chân không có số Arduino trên Mega, vd PD6). sbi/cbi trên PORTD là nguyên tử -> không đụng RX1/TX1 (PD2/PD3).
@@ -19,10 +20,20 @@ void PumpBus::begin() {
   PUMP_SERIAL.begin(PUMP_BAUD);
 }
 
-void PumpBus::request(uint8_t addr, char cmd) {
+void PumpBus::request(uint8_t addr, char cmd, char sDigit) {
+  // Tuyến phòng thủ cuối: CẤM gửi mọi lệnh ngoài whitelist đọc 3/4/7 (CLAUDE.md §14 mục 11.6) — kể cả khi gọi
+  // sai do bug tương lai, byte ghi (2/8/9...) không bao giờ ra khỏi board. Không đẩy gì lên bus, coi như timeout.
+  if (!isSendableCmd(cmd)) {
+    LOGF("!!! CHAN: tu choi gui lenh '%c' (ngoai whitelist 3/4/7) toi tru %02u", cmd, addr);
+    busy_ = false;
+    return;
+  }
   while (PUMP_SERIAL.available()) PUMP_SERIAL.read();   // bỏ rác còn sót
-  uint8_t n = formatAddr(addr, sent_);
+  addrLen_ = formatAddr(addr, sent_);
+  uint8_t n = addrLen_;
   sent_[n++] = cmd;
+  sent_[n++] = 'S';            // [Verified §14]: MỌI câu hỏi đều có hậu tố S<digit>, không chỉ lệnh 3
+  sent_[n++] = sDigit;
   sent_[n] = 0;
 
   deWrite(PUMP_DE_TX_LEVEL);

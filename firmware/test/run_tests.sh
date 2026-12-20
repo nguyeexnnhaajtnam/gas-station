@@ -2,8 +2,10 @@
 # Test firmware trên máy tính (C++17), không cần Arduino hay phần cứng:
 #   1. test_logic        — logic thuần (fw_logic, pump_protocol, clock_time)
 #   2. test_integration  — state machine THẬT (poller, uploader, rs485_pump, txqueue, config, rtc_clock, log)
-#                          trên phần cứng giả ở test/host/ (-DHOST_TEST); chạy 2 cấu hình: mặc định
-#                          + (PUMP_HAS_COUNTER=1, PUMP_DE_TX_LEVEL=LOW — DE đảo qua opto)
+#                          trên phần cứng giả ở test/host/ (-DHOST_TEST); chạy thêm 1 cấu hình
+#                          (PUMP_DE_TX_LEVEL=LOW — DE đảo qua opto). PUMP_HAS_COUNTER không còn build riêng:
+#                          lệnh 7 giả thuyết cũ (số đếm) THỰC RA là đồng hồ tổng (CLAUDE.md §14), không còn
+#                          ứng viên lệnh nào để bật cờ này lên test.
 #   bash firmware/test/run_tests.sh
 # Trình biên dịch: $CXX nếu đặt; không thì g++, clang++, .tools/w64devkit/bin/g++; trên Windows không có g++
 # thì dùng MSVC (cl.exe của Visual Studio Build Tools, có ASan, không có UBSan).
@@ -91,11 +93,11 @@ echo "== trinh bien dich: ${CXX:-MSVC $MSVC_ROOT}"
 status=0
 build test_logic "-I$SRC" "${LOGIC[@]}" || { echo "BUILD FAIL test_logic"; exit 1; }
 build test_integration "-DHOST_TEST -I$HOST -I$SRC" "${INTEG[@]}" || { echo "BUILD FAIL test_integration"; exit 1; }
-build test_integration_counter "-DHOST_TEST -DPUMP_HAS_COUNTER=1 -DPUMP_DE_TX_LEVEL=LOW -I$HOST -I$SRC" "${INTEG[@]}" || { echo "BUILD FAIL test_integration_counter"; exit 1; }
+build test_integration_de_low "-DHOST_TEST -DPUMP_DE_TX_LEVEL=LOW -I$HOST -I$SRC" "${INTEG[@]}" || { echo "BUILD FAIL test_integration_de_low"; exit 1; }
 
 echo; echo "== test_logic"; run test_logic || status=1
 echo; echo "== test_integration (mac dinh)"; run test_integration || status=1
-echo; echo "== test_integration (PUMP_HAS_COUNTER=1, DE dao muc LOW)"; run test_integration_counter || status=1
+echo; echo "== test_integration (DE dao muc LOW)"; run test_integration_de_low || status=1
 echo
 [ $status -eq 0 ] && echo "TAT CA XANH" || echo "CO TEST DO"
 exit $status

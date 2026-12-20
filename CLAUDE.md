@@ -30,9 +30,12 @@ Cò bơm + màn hình --> CHIP TRỤ BƠM (slave, 1 cổng RS485) --RS485 trực
 
 **FIRMWARE MỚI CHỈ NẠP CHO MASTER (SEENGATE). Không nạp cho chip trụ bơm.**
 
-## 4. Giao thức đọc trụ qua RS485 — [Verified in source + khách xác nhận khung]
+## 4. Giao thức đọc trụ qua RS485 — ⚠️ ĐÃ THAY THẾ bằng capture thật, xem §14
 
-Khung ASCII: `< [địa chỉ] [mã lệnh] [data] >`. KHÔNG phải Modbus.
+Mục này là GIẢ THUYẾT GỐC (nguồn: SEENPRO-...zip cũ, Slave_ESP/*.ino — code slave↔cò bơm đi WiFi của kiến trúc
+2022, zip KHÔNG có trong repo) — giữ lại để đối chiếu lịch sử, KHÔNG dùng để code nữa. Capture bus RS485 thật
+2026-12-19 (§14) cho thấy khung THẬT khác hẳn bảng dưới (baud 115200 không phải 9600, lệnh 3 không có
+dauCham/thoiGian, lệnh 7 mới là đồng hồ tổng chứ không phải lệnh 6, mọi câu hỏi có hậu tố `S<digit>`...).
 
 | Mã | Chức năng | Gửi | Trả về |
 |---|---|---|---|
@@ -44,9 +47,8 @@ Khung ASCII: `< [địa chỉ] [mã lệnh] [data] >`. KHÔNG phải Modbus.
 | 8 | Ghi tổng ca | `<addr 8 [data]>` | báo nhận |
 | a | Đọc thời gian | `<addr a>` | 6 ký tự |
 
-Nguồn: SEENPRO-...zip cũ (Slave_ESP/*.ino — code slave↔cò bơm). Zip này KHÔNG có trong repo.
-
-[Unknown] quan trọng: giao thức master↔chip-trụ qua RS485 KHÔNG có trong source 2022 (hồi đó master↔slave đi WiFi). Khung `<addr+lệnh>` là giả thuyết mạnh (khách xác nhận khung "xóa số → data → dừng" = `<...>`) — phải nghe 1 lần đường RS485 giữa MASTER và trụ thật (USB-RS485) để chốt byte trước go-live (kế hoạch §7d). Đây là giao thức riêng của SeenPro, KHÔNG phụ thuộc hãng trụ. Không chặn việc viết code: build theo giả thuyết + simulator, confirm sau.
+[Unknown] còn treo từ bảng này (chưa capture tới): lệnh 2/8/9 (ghi giá/tổng ca/giờ) và lệnh `a` (đọc giờ) — §14
+chỉ nghe được chiều ĐỌC bình thường, không thử lệnh ghi. Lệnh 6 thật sự làm gì vẫn [Unknown] hoàn toàn (§14 mục 5).
 
 ## 5. Format thẻ SD (deploy thật) — [Verified] từ 2 dump thật
 
@@ -248,11 +250,15 @@ Câu lớn nhất: trụ có đọc lại giao dịch cũ theo mã không? CÓ �
 - **E. Format MABOM cũ**: không liên quan — firmware mới tự định nghĩa hàng đợi riêng.
 - **F. upload4.php / synclog.php**: chưa cần (chỉ cho §7c).
 - **G. Bảo mật (GẤP)**: xoá credential SeenPro khỏi `rescue_seenpro.py` + `docs/crawl-api-inventory.md`, rotate mật khẩu TRƯỚC khi push.
-- **H. Vẫn [Unknown]** (chốt bằng capture §7d):
-  - địa chỉ trụ 1 hay 2 ký tự; `trangThai` 1 ký tự hay mã 584/253; baud. (Bus đã chốt = Serial1, §13; còn chân DE/mức DE.)
-  - lệnh 6/7 là tổng tích luỹ / tổng ca / số đếm; có reset không; độ phân giải; theo vòi hay gộp.
-  - trụ có đọc lại giao dịch cũ theo mã không ("đồng bộ sổ" vs "poll nhanh + đối soát").
-  - → Tất cả là hằng số trong khối PROTOCOL (`firmware/seengate/pump_protocol.h`); tầng protocol để STUB, build theo giả thuyết + simulator.
+- **H. Đã chốt bằng capture §14 (2026-12-19):** địa chỉ 1 ký tự (không đệm 0); baud 115200; `trangThai` 2 ký tự
+  (không phải mã 3 chữ số 584/253 — điều đó có thể là mã khác, không phải trường này); lệnh 7 = tổng lít (mL),
+  KHÔNG phải lệnh 6; bus/DE đã chốt từ flash-test §13. Tất cả đã vào `firmware/seengate/pump_protocol.h` làm
+  hằng số [Verified], không còn STUB.
+  **Vẫn [Unknown]** (xem §14 mục 7 để đủ danh sách):
+  - địa chỉ trụ ≥ 10 (trạm > 9 trụ) đánh địa chỉ thế nào.
+  - lệnh 6 là gì; lệnh 7 có reset không (tổng ca?); theo vòi hay gộp cả trụ.
+  - trụ có đọc lại giao dịch cũ theo mã không ("đồng bộ sổ" vs "poll nhanh + đối soát") — vẫn CHƯA capture được.
+  - ý nghĩa đầy đủ của hậu tố `S<digit>` ở lệnh 4/7 (lệnh 3 đã suy ra khá chắc, xem §14 mục 6).
 
 ### Trạng thái triển khai (2026-12-04)
 
@@ -383,13 +389,20 @@ Câu lớn nhất: trụ có đọc lại giao dịch cũ theo mã không? CÓ �
 - Có lọc trùng + giới hạn tần suất.
 - Firmware giữ Serial log (debug tại chỗ). Cân nhắc log SD xoay vòng (hộp đen) cho sự kiện quan trọng, ghi nhẹ để không chặn quét.
 
-### 12.5. Bổ sung câu hỏi CAPTURE (§7d)
+### 12.5. Bổ sung câu hỏi CAPTURE (§7d) — phần lớn đã trả lời ở §14 (2026-12-19)
 
-- Khi trụ đứng hẳn, master đọc KHỚP đúng hay lệch cố định? Sau "done" bao lâu số mới đứng?
-- Mốc chốt ("Đang in") có ở MỌI lần bơm hay chỉ khi in hoá đơn? `trangThai` nào = đã chốt?
-- Ở nhịp quét hợp lý, rớt 2 mã thực tế hiếm cỡ nào? (quyết có cần chip-2 không)
-- Trạm lỗi thực tế mấy trụ? (so với ngưỡng ~8)
-- (cũ) lệnh 6 tích luỹ hay tổng ca; lệnh 7 tiền hay số đếm; đọc theo mã được không; độ phân giải; theo vòi hay gộp.
+- ~~Khi trụ đứng hẳn, master đọc KHỚP đúng hay lệch cố định? Sau "done" bao lâu số mới đứng?~~ — [Verified §14
+  mục 3]: đứng hẳn ở status[1]='2' (vừa xong), số ĐÚNG ngay (ví dụ 5e không thấy lệch kiểu 19980/20000 lúc "2";
+  lệch chỉ thấy lúc status[1]='8' đang bơm, là chuyện khác — đang bơm thì số còn tăng, không phải chưa chốt).
+- ~~Mốc chốt ("Đang in") có ở MỌI lần bơm hay chỉ khi in hoá đơn? `trangThai` nào = đã chốt?~~ — [Verified §14
+  mục 3]: `trangThai` = 2 ký tự, chốt khi status[1] CHUYỂN sang '2'. "Đang in" của chú có thể là mô tả cảm tính,
+  KHÔNG phải một giá trị `trangThai` riêng — chưa thấy mã nào khác '2' đóng vai trò "chốt".
+- Ở nhịp quét hợp lý, rớt 2 mã thực tế hiếm cỡ nào? (quyết có cần chip-2 không) — CHƯA đo được (vali demo không
+  đại diện tải thật 8+ trụ).
+- Trạm lỗi thực tế mấy trụ? — CHƯA đo.
+- ~~(cũ) lệnh 6 tích luỹ hay tổng ca; lệnh 7 tiền hay số đếm~~ — [Verified §14 mục 5]: lệnh 7 = đồng hồ tổng lít
+  (mL), KHÔNG phải số đếm; lệnh 6 vẫn hoàn toàn [Unknown] (chưa thấy trong log). Còn mở: lệnh 7 có reset theo ca
+  không; theo vòi hay gộp cả trụ (trụ capture chỉ có 1 vòi/trụ nên chưa phân biệt được).
 
 ### 12.6. Chip-2 (dự phòng) — [Inference]
 
@@ -559,8 +572,232 @@ Câu lớn nhất: trụ có đọc lại giao dịch cũ theo mã không? CÓ �
 - Core Arduino Mega mặc định `F_CPU=16000000` → cần board definition riêng (`boards.local.txt` hoặc PlatformIO `board_build.f_cpu = 14745600L`).
 - Backend trên Render chỉ HTTPS; ATmega2560 + W5500 không làm TLS thực tế → cần endpoint HTTP (relay/proxy) hoặc server khác; apiKey sẽ đi plaintext. Render free cold start ~1 phút > timeout 2–3s (queue chịu được, nhưng sẽ retry nhiều).
 - Nếu SD bị thay/format, `/SEQ` reset → txid lặp → backend coi là trùng, trả 200 và BỎ data mới. Cần chống: thêm boot/epoch id vào txid hoặc backend trả lỗi khi trùng txid mà payload khác.
-- `trangThai` là 1 ký tự trong khung nhưng giá trị báo cáo (584/253) là 3 chữ số → mâu thuẫn, cần capture.
-- Định dạng `addr` (1 ký tự hay 2 số "01"? trụ ≥10?) chưa rõ.
-- `finishedAt` lấy từ RTC của MASTER (§10C, đã làm driver DS1307); thoiGian[12] từ trụ / lệnh `a` là nguồn dự phòng chưa dùng.
+- ~~`trangThai` là 1 ký tự trong khung nhưng giá trị báo cáo (584/253) là 3 chữ số → mâu thuẫn, cần capture.~~ —
+  [Verified §14]: `trangThai` thật là 2 ký tự; 584/253 không khớp với bất kỳ cặp nào thấy trong log, có thể là mã
+  một hệ thống khác (POS/hoá đơn) chứ không phải trường này.
+- ~~Định dạng `addr` (1 ký tự hay 2 số "01"? trụ ≥10?) chưa rõ.~~ — [Verified §14]: 1 ký tự cho trụ 1-9. Trụ ≥10
+  vẫn [Unknown].
+- `finishedAt` lấy từ RTC của MASTER (§10C, đã làm driver DS1307); thoiGian[12] từ trụ / lệnh `a` là nguồn dự phòng
+  chưa dùng. [Verified §14]: khung lệnh 3 thật KHÔNG có trường giờ (`thoiGian` không tồn tại) — `finishedAt` CHỈ
+  còn nguồn RTC của MASTER; lệnh `a` (đọc giờ trụ) chưa thấy trong log, vẫn không dùng được.
 - Timeout 1s/trụ × 16 trụ chết = 16s chặn vòng → dùng state machine non-blocking, timeout ngắn (~150ms).
 - Pseudocode `Serial2.print("<" + addr + "3>")` là cộng con trỏ trong C++ (bug) → dùng buffer char + snprintf.
+
+## 14. Giao thức master ↔ trụ — kết quả bắt gói thật (2026-12-19)
+
+Nguồn: nghe lén bus RS485 trong vali demo (master gốc SEENGATE + 1 bo trụ thật + encoder), USB–RS485 kẹp song
+song (nghe thụ động), Serial Monitor 115200. `[Verified]` = thấy trực tiếp trong log, đối chiếu được với màn
+hình trụ · `[Inference]` = suy luận, cần chú xác nhận / bắt thêm. **Thay thế toàn bộ §4 cũ** — §4 giờ chỉ giữ
+để đối chiếu lịch sử.
+
+### 14.1. Lớp vật lý — [Verified]
+
+115200 baud, 8N1 (không phải 9600). Khung `< … >` ASCII, không có checksum trong bất kỳ khung nào.
+
+### 14.2. Câu hỏi của master — [Verified] khung, [Inference] ý nghĩa S\<n>
+
+Dạng `< địa chỉ[1] lệnh[1] S digit[1] >`, ví dụ `<13S0>` = trụ 1, lệnh 3, S0. Địa chỉ 1 chữ số (không đệm 0).
+Master quét vòng 2→3→…→8→1 liên tục; trụ không tồn tại thì im lặng.
+
+MỌI câu hỏi đều có hậu tố `S<digit>` — kể cả lệnh 4/lệnh 7, không chỉ lệnh 3. Với lệnh 3: S0 = hỏi thường; khi
+trụ vừa báo trạng thái đặc biệt (status[1] = 2/7/9) thì lần hỏi KẾ TIẾP master lặp lại đúng chữ số đó
+(`x7→<n3S7>`, `x2→<n3S2>`, `x9→<n3S9>`) như một cái "ack", rồi trụ mới chuyển tiếp/xoá cờ — thấy nhất quán ở
+nhiều đoạn log độc lập (đổi giá §14.6, nhấc vòi/xong §14.8). Với lệnh 4/lệnh 7 lúc khởi động thấy S1/S2 — CHƯA
+rõ đây là ack tương tự hay chỉ là quy ước bookkeeping riêng của master gốc (§14.10 mục còn mở). Firmware mới
+(`ackDigitFor()` trong `pump_protocol.cpp`) chỉ làm theo phần ĐÃ CHẮC: ack cho lệnh 3 theo status[1] gần nhất,
+còn lệnh 4/7 luôn gửi S0.
+
+### 14.3. Lệnh 3 — đọc màn hình / giao dịch hiện tại — [Verified]
+
+Trả lời: `< addr[1] TIỀN[8] LÍT[8] TRẠNG_THÁI[2] >` → 19 ký tự trong ngoặc.
+
+- Tiền/lít: **8 ký tự, hàng đơn vị đứng TRƯỚC** (little-endian theo vị trí thập phân); `:` = vị trí không có chữ
+  số (không phải chữ số 0) — toàn bộ 8 ký tự `:` khi giá trị = 0 ("màn hình vừa xoá về 0").
+- Lít CỐ ĐỊNH 2 chữ số thập phân (không còn `dauCham` thay đổi được như giả thuyết cũ).
+- Đối chiếu màn hình (4 ví dụ, xem log gốc): `<15613161:8976::::20>` → 1.613.165đ / 67,98L; `<1331826::7462::::12>`
+  → 628.133đ / 26,47L (= 23.730đ/L); `<1000212::398:::::10>` → 212.000đ / 8,93L; `<10003586:60731:::22>` →
+  6.853.000đ / 137,06L (lít 5 chữ số vẫn gọn trong ô 8 ký tự).
+- `TRẠNG_THÁI` 2 chữ số: chữ số THỨ HAI (status[1]) là mã thật — `0` nghỉ · `8` đang bơm · `2` vừa xong (CHỐT ở
+  đây, tiền/lít vẫn là số giao dịch vừa hoàn tất) · `7` nhấc vòi/xin bơm [Inference] · `9` vừa đổi giá. Chữ số
+  ĐẦU (status[0]) — **CHƯA RÕ** [Unknown]; giả thuyết "cờ lật 1↔2 mỗi giao dịch" đã bị BÁC BỎ (2 lần bơm liền
+  không lật: 10→18→12 rồi lại 10→18→12).
+- `;` thay cho cả 2 ô tiền/lít = giao dịch vừa hiển thị bị XOÁ vì giao dịch mới bắt đầu trước khi master kịp xác
+  nhận (thấy khi bơm 2 lần liền tay, §14.9) — KHÔNG phải lỗi khung, là trạng thái hợp lệ nhưng "không có số".
+- ⚠️ Giá có thể hiển thị sai đơn vị trên app hiện tại ("28 ₫" thay vì "25.650 ₫") — nghi backend/FE đang thiếu
+  hệ số đâu đó NGOÀI khung RS485 này; chưa xác nhận, không tự ý nhân hệ số ở tầng firmware.
+
+### 14.4. Lệnh 4 — giá — [Verified]
+
+`<addr 4 S n>` → `< addr[1] giá[5] S<digit> >`, thứ tự BÌNH THƯỜNG (không đảo), không có `:`. Vd `<123730S0>` =
+trụ 1, giá 23.730đ — khớp màn hình.
+
+### 14.5. Lệnh 7 — đồng hồ tổng lít — [Verified], thay thế hoàn toàn giả thuyết "lệnh 6"
+
+`<addr 7 S n>` → `< addr[1] tổng[9] S<digit> >`. 9 chữ số, thứ tự bình thường, **đơn vị mL** (không phải 0,01L
+như giả thuyết cũ): `158300000` = 158.300,000 L. Tăng đúng bằng số lít mỗi lần bơm (đối chiếu 3 lần bơm liên
+tiếp, lệch tối đa 16 mL do màn hình lệnh 3 làm tròn 0,01L còn đồng hồ tổng chính xác tới mL) — đây là "oracle"
+cho đối soát lớp 4 (CLAUDE.md §7b), độ phân giải 1 mL.
+
+**Lệnh 6 chưa thấy trong log** — hoàn toàn [Unknown], không dùng.
+
+### 14.6. Luồng đổi giá — [Verified] trình tự, [Inference] ý nghĩa S9
+
+`<13S0>` → trụ báo status "…19" (status[1]='9') → master `<14S0>` đọc giá mới → trụ trả giá kèm `S9` → master
+`<13S9>` (ack) → trụ về "…10" (status[1]='0'). Lúc status[1]='8' (đang bơm), tiền và lít có thể lệch 0,1–0,3%
+so với tiền=lít×giá — đây chính là hiện tượng "đọc số CHƯA CHỐT" (19980/20000) đã biết từ §12.1, KHÔNG phải lỗi
+tốc độ quét; lúc status[1]='2' thì luôn khớp chính xác.
+
+### 14.7. Thời gian quét của master gốc — [Verified, mốc giờ chính xác tới ms]
+
+Trụ trả lời sau 16,5–19,6 ms kể từ đầu câu hỏi. Master gốc gửi câu kế tiếp 45–50 ms sau khi nhận trả lời. Địa
+chỉ không có trụ: master chờ hết timeout ~332–335 ms (có lúc ~400 ms khi bận việc khác). 1 vòng 8 địa chỉ mất
+2,40–2,47 s → mỗi trụ thật chỉ được hỏi ~mỗi 2,45 s — **đây là cơ chế chính gây mất mã** (trong khoảng 2,45s đó
+nếu có ≥2 lần bơm sát nhau thì lỡ chắc).
+
+→ Hệ quả thiết kế: `PUMP_RESPONSE_TIMEOUT_MS` 150ms hiện tại đã rộng rãi (~10x so với 16,5–19,6 ms thật, an
+toàn); `POLL_ROUND_MS` 300ms + chỉ hỏi trụ có cấu hình (không hỏi tràn lan như master gốc) → một vòng quét của
+firmware MỚI chỉ mất vài chục ms, nhanh hơn RẤT nhiều so với 2,45s của master gốc — đây là ưu điểm thiết kế có
+sẵn, không cần sửa thêm vì lý do này.
+
+### 14.8. Bơm liền tay — tái hiện lỗi mất mã & bằng chứng đối soát cứu được — [Verified]
+
+Hai lần capture độc lập (bơm 2–3 lần liên tiếp không nghỉ) đều cho thấy: số CUỐI của lần bơm trước có thể bị
+thay bằng `;` trước khi master kịp đọc (khung vẫn mang status[1] cũ thêm 1-2 lần đọc rồi mới đổi). Trong cả 2
+lần, **đồng hồ tổng (lệnh 7) vẫn tăng đúng tổng số lít thật** — chênh giữa 2 lần đọc đồng hồ tổng = đúng tổng
+các lần bơm (kể cả lần bị mất số), trừ các lần ĐÃ chốt được ra thì ra đúng số của lần bị lỡ (sai số ≤ 1 mL do
+làm tròn màn hình). → Bằng chứng trực tiếp cho thiết kế đối soát lớp 4 (CLAUDE.md §7b): lệnh 3 có thể lỡ số
+cuối, nhưng lệnh 7 luôn đối chiếu ra đúng phần bị lỡ trong vòng 1 cửa sổ (≤15 phút) — KHÔNG mất tiền âm thầm,
+chỉ chậm hơn so với việc tái dựng giao dịch ngay lập tức (lớp 2-3, chưa làm — xem §7b mục "Lớp 2-3 CHƯA CÓ").
+
+### 14.9. Khởi động master gốc — [Verified trình tự], [Inference mạnh] ý nghĩa
+
+- Khởi động mất ~1 phút trước gói đầu tiên — giả thuyết mạnh: `Ethernet.begin(mac)` chờ DHCP, thư viện timeout
+  mặc định 60s, vali demo không cắm mạng. Firmware MỚI đã tránh được: quét trụ KHÔNG đợi mạng (§12.2), mạng chạy
+  nền; production dùng IP tĩnh (§12.3) nên không có pha chờ DHCP này.
+- Trình tự quan sát: `<n7S1>` cho mọi n (đọc totalizer, S1) → `<14S2>` (đọc giá, S2) → `<13S9>` (đọc giao dịch,
+  S9) rồi mới vào vòng quét thường (S0). **Totalizer bị cắt khi mất điện: tròn về lít chẵn** (vd `...2062` trước
+  khi rút điện → `...2000` sau khi cắm lại) — bo trụ có vẻ chỉ lưu totalizer theo lít chẵn khi mất điện
+  [Inference mạnh]. → Đối soát phải chấp nhận totalizer tụt < 1 L sau khi trụ mất điện là BÌNH THƯỜNG, không
+  báo động sai (logic `forcedCloseTotal`/dung sai `RECON_TOL_*` hiện tại đã đủ rộng cho việc này, không cần sửa
+  thêm riêng cho trường hợp khởi động).
+- Firmware MỚI **không** bắt chước chuỗi khởi động S1→S2→S9 này: với cơ chế ack-theo-status chung (§14.2), lần
+  đọc cmd3 ĐẦU TIÊN sau boot sẽ thấy status cũ còn sót (nếu có) và tự động hội tụ về đúng ack ở lần đọc kế tiếp
+  — chỉ chậm hơn đúng 1 vòng quét so với master gốc, không cần state đặc biệt cho lúc khởi động.
+
+### 14.10. Hệ quả cho firmware — ĐÃ ÁP DỤNG (2026-12-19, firmware 0.6.0)
+
+- `PUMP_BAUD=115200`, `PUMP_ADDR_WIDTH=1`; mọi câu hỏi có hậu tố `S<digit>` (`PumpBus::request` 3 tham số).
+- `pump_protocol.cpp` viết lại `parseTxn`: `addr[1]+tien[8]+lit[8]+trangThai[2]`, đảo chữ số kiểu
+  little-endian, `:` = trống, lít cố định 2 số lẻ. `decode8()` từ chối mọi ký tự khác `0-9`/`:` (kể cả `;`) —
+  coi là khung không có số hợp lệ, không suy ra số từ khung đó (đúng theo "kiểm định dạng chặt").
+  `PumpBus::payload()` bỏ đúng số ký tự địa chỉ VỪA GỬI (không phải hằng số cố định) — an toàn cho cả addr ≥ 10
+  dù cách đánh địa chỉ đó vẫn [Unknown].
+- Chốt giao dịch theo `status[1]`: `'2'` = CHỐT (giữ nguyên luật đọc-kép xác nhận §12.2 không đổi), còn lại =
+  active. fp (fingerprint chống chốt trùng sau reboot) CHỈ còn dựa trên tiền+lít — khung thật không có giờ để
+  trộn vào như giả thuyết cũ, không còn phân biệt được 2 lần đọc CÙNG tiền+lít ở 2 THỜI ĐIỂM khác nhau trong 1
+  phiên chạy liên tục bằng fp (không cần: trạng thái ACTIVE/DONE đã lo việc "giao dịch mới" trong 1 phiên; fp chỉ
+  cần cho trường hợp qua reboot).
+- `CMD_READ_TOTAL` đổi `'6'`→`'7'`; `TOTAL_DECIMALS` đổi `2`→`3` (đơn vị tổng CHÍNH LÀ mL, làm `mlToTotalUnits`
+  thành phép đồng nhất). `CMD_READ_COUNT` đặt `'\0'` (không dùng `'7'` nữa vì trùng totalizer) — hạ tầng
+  `PUMP_HAS_COUNTER` giữ lại (code `reconcile()` không đổi) nhưng không còn ứng viên lệnh nào để bật; bỏ biến
+  thể test `test_integration_counter` (không còn ý nghĩa để test).
+- `pump_sim.ino` + `test/host/fake_hw.cpp` viết lại theo đúng khung thật (dùng chính các gói ví dụ ở §14.3 làm
+  test vector) — bộ test host (`firmware/test/run_tests.sh`) chạy lại **XANH TOÀN BỘ**: `test_logic` 63/63,
+  `test_integration` 12/12 × 2 cấu hình. Trong lúc viết lại bắt được VÀ SỬA 2 lỗi thật trước khi chạm phần cứng:
+  (1) `parseTxn` cũ trộn `status` vào fingerprint, làm 2 lần đọc "đang bơm"/"xong" của CÙNG 1 giao dịch bị coi là
+  2 giao dịch khác nhau; (2) bộ giả lập trụ ban đầu encode lít theo đơn vị mL thay vì centilít, gây sai lệch 10
+  lần trên trường lít (6,45L hiện thành 64,50L) — nếu không bắt ở tầng test thì sẽ sai cả đối soát đồng hồ tổng
+  lẫn số tiền hiển thị ngoài trạm thật.
+- `firmware/README.md` cập nhật mục giao thức + đối soát + test harness theo đúng trên.
+
+**CHƯA làm** (nằm ngoài phạm vi đợt sửa này, cần quyết định riêng):
+- Lớp 2-3 (tái dựng giao dịch bị `;` từ lần đọc "đang bơm" cuối, so khớp lại bằng totalizer — §6/§7b mục "Lớp
+  2-3 CHƯA CÓ"). Hiện dựa hoàn toàn vào lớp 4 (đối soát 15 phút) để không mất tiền âm thầm — ĐÚNG nhưng chậm hơn.
+- Không mô phỏng chuỗi khởi động S1→S2→S9 của master gốc (xem lý do ở §14.9) — nếu capture sau này cho thấy trụ
+  THẬT SỰ cần chuỗi này để "mở khoá" (chứ không chỉ là quét bình thường trùng hợp lộ ra state cũ) thì phải thêm
+  lại.
+- Không tự nhân hệ số cho giá hiển thị sai đơn vị trên app hiện tại (§14.3) — cần xác nhận với backend/SeenPro
+  trước, việc đó nằm ở tầng tích hợp SeenPro (`backend/.../integration/seenpro/`), không phải firmware RS485 này.
+
+### 14.11. Còn mở — hỏi chú / bắt thêm capture
+
+1. Trụ địa chỉ ≥ 10 (trạm > 9 trụ) đánh địa chỉ thế nào — xem thêm §14.12 mục 1 (tối đa 8 trụ).
+2. Ý nghĩa đầy đủ của `S<digit>` ở lệnh 4/lệnh 7 khi MASTER gửi (S1 lúc khởi động là gì; sao có lúc S0/S2/S9).
+   Riêng thao tác đọc lệnh 7 ngay sau trạng thái `x9` (đổi giá) — gọi tắt "Total+9" — CHƯA có log nào bắt được
+   trong 2 đợt capture; xem §14.12 mục 5 (đã thêm log raw để đợt capture sau tự bắt được).
+3. `status[0]` — tên biến đúng bằng "daucham" theo source 2022 (§14.12 mục 2), nhưng GIÁ TRỊ/Ý NGHĨA ở giao thức
+   thật (không còn là số chữ số thập phân, vì lít đã cố định 2 số lẻ) vẫn hoàn toàn [Unknown].
+4. Trạng thái `x7` có đúng là "nhấc vòi/xin bơm" không; bảng mã trạng thái đầy đủ ngoài 0/2/7/8/9.
+5. Lệnh 6 là gì; lệnh 7 có reset theo ca không; theo vòi hay gộp cả trụ (trụ capture chỉ có 1 vòi).
+6. ~~Lệnh 2/8/9 còn là lệnh ghi thật không~~ — CHƯA xác nhận được bằng capture (vẫn chỉ nghe thụ động), nhưng
+   KHÔNG CÒN LÀ CÂU HỎI CẦN TRẢ LỜI TRƯỚC KHI RA TRẠM: đã chốt làm chính sách an toàn — firmware tuyệt đối không
+   gửi 2/8/9 bất kể câu trả lời là gì (whitelist `isSendableCmd()`, §14.12 mục 3). Vẫn hỏi chú nếu có dịp, chỉ để
+   biết thêm, không phải để mở khoá tính năng nào.
+7. Trụ có đọc lại được giao dịch cũ theo mã bơm không ("đồng bộ sổ" vs chỉ "poll nhanh + đối soát" như hiện tại).
+
+### 14.12. Review trước khi lên phần cứng (2026-12-20) — bổ sung từ chú
+
+- **1. Tối đa 8 trụ, địa chỉ 1-8.** Khớp với việc master gốc chỉ quét 2→3→…→8→1 (§14.2) — giờ hiểu đây là giới
+  hạn CỦA GIAO THỨC/PHẦN CỨNG đời này, không chỉ là cấu hình riêng của máy demo. MAXSLAVE=16 từng thấy trong SD
+  dump (§5) nhiều khả năng thuộc đời máy CŨ khác. Áp dụng: cảnh báo lúc boot nếu cấu hình > 8 trụ
+  (`PUMP_COUNT_SOFT_MAX` trong `poller.h`, log ở `seengate.ino`) — CHƯA ép cứng (không đủ tự tin để chặn hẳn một
+  cấu hình có thể vẫn chạy được), xem §14.13.
+- **2. `status[0]` = "daucham"** theo đúng tên biến `b[18]` trong source 2022 Slave_ESP (§4 cũ/§5f gốc) — xác
+  nhận vị trí byte, KHÔNG xác nhận lại được ý nghĩa (xem §14.11 mục 3).
+- **3. Whitelist lệnh gửi đi: chỉ 3/4/7; cấm tuyệt đối 2/8/9** (lệnh ghi theo source 2022). Áp dụng ở tầng thấp
+  nhất có thể: `PumpBus::request()` (`rs485_pump.cpp`) từ chối thẳng, không đẩy byte nào lên bus, nếu lỡ gọi với
+  lệnh ngoài whitelist — xem §14.13.
+- **4. Đồng hồ tổng tụt sau mất điện trụ:** tụt < 1 L = BÌNH THƯỜNG (đồng hồ chỉ lưu theo lít chẵn khi mất điện,
+  §14.9) — không tạo giao dịch bù, log nhẹ (không phải biến cố). Tụt ≥ 1 L = RESET thật — vẫn không tạo giao dịch
+  bù (không đủ cơ sở suy lượng đã bơm trước khi tụt), nhưng ghi sự kiện rõ ràng hơn (log `!!!` + báo cáo lên
+  backend như cũ). Ngưỡng `RECON_MINOR_DROP_ML` (`fw_logic.h`) = 1000 mL.
+- **5. "Total+9" (đọc lệnh 7 ngay sau trạng thái đổi giá x9) chưa có log nào trong 2 đợt capture** — không đủ dữ
+  liệu để code theo. Đã thêm 2 việc để đợt capture SAU tự thu được: (a) cơ chế ack-echo-theo-trạng-thái
+  (`ackDigitFor()`, đã có từ §14.10) tự áp dụng cho MỌI chữ số trạng thái cần ack, kể cả x9, không cần code riêng
+  cho "Total+9"; (b) khi ack KHÔNG phải mặc định (tức đang echo một trạng thái đặc biệt — 2/7/9), nên bật log raw
+  đầy đủ khung gửi/nhận để dễ đối chiếu sau — xem §14.13 (mục còn làm, chưa áp dụng xong trong 0.7.0).
+
+### 14.13. Đã làm firmware 0.7.0 (2026-12-20) — áp dụng §14.12 + review trước phần cứng
+
+- **Build AVR thật** (arduino-cli local, không chỉ avr-g++ syntax-check): `arduino:avr:mega:cpu=atmega2560`.
+  Flash 59.634 B / 253.952 B (23%), RAM toàn cục 4.755 B / 8.192 B (58%) — dưới ngưỡng 75%, KHÔNG cần cắt gì
+  (không dùng `String` ở đâu trong `firmware/seengate/` từ trước tới giờ). `--warnings all`: sạch, 0 cảnh báo.
+  Build cả biến thể SEENGATE thật (F_CPU 14.7456 MHz): tương tự, 23%/58%.
+- **Giao dịch BÙ (lớp 2-3) khi gặp `;`** — `poller.cpp` (`gapCheckNow`, `commitGapFill`) + `fw_logic.cpp`
+  (`buildGapTxn`, `buildGapTxnJson`): đọc lệnh 7 NGAY khi (a) thấy status vừa chuyển sang `x2` nhưng tiền/lít là
+  `;` (không đọc được số nào — `peekStatus()` vẫn đọc được 2 ký tự trạng thái dù `parseTxn()` đã từ chối cả
+  khung), hoặc (b) SAU MỌI lần chốt x2 bình thường (double-miss ngay trong lúc xử lý). Không đợi cửa sổ 15 phút.
+  Giá/metadata suy từ ảnh chụp lần đọc "đang bơm" (status[1]='8') gần nhất còn nhớ (`last18` mỗi trụ) — gửi KÈM
+  trong JSON của CHÍNH giao dịch bù (`"gapFill":true,"gapMeta":{...}`), KHÔNG tạo giao dịch riêng. Backend HIỆN
+  CHƯA đọc 2 field thêm này (bị bỏ qua vô hại — `DeviceTransactionNormalizer` chỉ lấy field nó biết) — muốn hiện
+  trên UI/DB cần một migration + cập nhật normalizer riêng, CHƯA làm ở đợt này.
+  Test replay đúng kịch bản capture_20261219_162013.txt (`test/test_integration.cpp`,
+  `replay_capture_20261219_double_sale_with_wiped_first_txn`): lần 1 (835.000đ/16,70 L hiển thị cuối, bị xoá)
+  → bù đúng 16,705 L (835.250đ, từ chênh đồng hồ tổng) kèm metadata lần "đang bơm" cuối; lần 2 (590.000đ/11,80 L)
+  đi qua đường bình thường, không bị ảnh hưởng.
+- **Whitelist lệnh gửi** — `pump_protocol.h` (`isSendableCmd()`) + `rs485_pump.cpp` (`PumpBus::request()` từ chối
+  ngay, không đẩy byte nào lên bus, nếu `cmd` ngoài {3,4,7}; log `!!! CHAN`).
+- **S2 chỉ gửi sau khi SD ghi xong** — `poller.cpp`: `ackIfNotPendingCommit()` bỏ qua việc cập nhật ack khi
+  `status[1]==TXN_STATUS_DONE`; ack đó chỉ được đặt SAU `txq::main.enqueue()` thành công, trong `commit()`
+  (dòng 109-110) và `commitGapFill()` (dòng 139) — tránh ack sớm rồi mất dữ liệu nếu SD lỗi/mất điện giữa chừng.
+- **Khởi động: đọc lệnh 7 + lệnh 4 mỗi trụ TRƯỚC khi vào vòng quét** — `poller.cpp` (`Phase::BootPrice`/
+  `Phase::BootTotal`, bắt đầu từ `poller::begin()`). CHỈ đọc + log (không lấy làm mốc cửa sổ ngay): nếu trụ đang
+  hiển thị 1 giao dịch TỪ TRƯỚC lúc lắp MASTER mà lấy mốc ngay lúc này, lít của giao dịch đó bị "nuốt" vào mốc
+  rồi cộng thêm lần nữa khi giao dịch được chốt bình thường → báo EXCESS giả ngay cửa sổ đầu tiên (bắt được bởi
+  chính bộ test khi thử literal theo §14.9's mô tả). Mốc THẬT vẫn lấy ở cơ hội đầu tiên trụ rảnh trong vòng quét
+  thường, như từ 0.6.0.
+- **Timeout 50 ms** (`rs485_pump.h`, từ 150 ms — khớp §14.7: trụ thật trả lời 16,5-19,6 ms, 50 ms là ~2,5x biên
+  an toàn). **Địa chỉ offline chỉ hỏi lại mỗi 3 giây** (`OFFLINE_RETRY_MS` trong `poller.h`), không hỏi mỗi vòng
+  300 ms nữa — `poller.cpp` Idle-phase bỏ qua các địa chỉ đã offline mà chưa tới hạn hỏi lại.
+- **Cảnh báo (không ép cứng) khi cấu hình > 8 trụ** — `seengate.ino` setup(), so với `PUMP_COUNT_SOFT_MAX`.
+- **Mạng không chặn vòng quét — xác nhận, có bảo lưu:** `poller::tick()`/`uploader::tick()`/`networkTick()` đều
+  được gọi MỖI VÒNG `loop()` (seengate.ino, hàm `loop()`), không có vòng nào chờ nhau. NHƯNG `Ethernet.begin()`
+  (chế độ DHCP, dev-only) vẫn là lệnh CHẶN bên trong `setup()` — có thể mất tới `DHCP_TIMEOUT_MS`=6000 ms TRƯỚC
+  KHI `loop()` (và do đó `poller::tick()`) chạy lần đầu, vì `setup()` chạy xong mới tới `loop()` (Arduino đơn
+  luồng) — đổi thứ tự gọi `poller::begin()`/`networkBegin()` bên trong `setup()` KHÔNG đổi được điều này. Nhánh
+  **IP TĨNH (production, §12.3) không có vấn đề này** — `Ethernet.begin(mac, ip, dns, gateway, subnet)` không
+  thương lượng DHCP, gần như tức thời. Đây là lý do GỐC production bắt buộc IP tĩnh, không phải chỉ để tránh
+  delay khi MẤT mạng giữa chừng (`networkTick()`, không chặn — đã đúng từ 0.5.0).
+- **Log raw khi ack chuyển sang trạng thái đặc biệt (7/9)** — `poller.cpp` (`ackIfNotPendingCommit()`): log
+  `trangThai`/tiền/lít thô ngay lúc chuyển ack, để đợt capture sau tự bắt được "Total+9" nếu nó xảy ra thật
+  (§14.12 mục 5) — không cần code riêng cho tình huống đó, cơ chế ack-echo chung đã tự xử lý.

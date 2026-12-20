@@ -40,9 +40,7 @@ struct Pump {
   bool active = false;
   uint32_t startedAt = 0;
   uint32_t doneVolMl = 0, doneAmount = 0;
-  char doneTime[13] = "011226000000";
-  uint32_t totalMl = 123456780;    // đồng hồ tổng (mL); lệnh 6 trả đơn vị 0,01 L
-  uint32_t counter = 0;            // lệnh 7: số lần bơm luỹ kế
+  uint32_t totalMl = 123456780;    // đồng hồ tổng (mL) — lệnh 7 trả THẲNG đơn vị này ([Verified] CLAUDE.md §14)
   std::deque<std::string> script[128];   // phản hồi soạn sẵn theo lệnh (ưu tiên hơn mô hình). "!TIMEOUT" = im lặng
 
   uint32_t currentVolMl() const;
