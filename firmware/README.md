@@ -59,8 +59,8 @@ Cách nhanh trong repo này: arduino-cli 1.6.0 + core AVR 1.8.8 + Ethernet 2.0.2
 ```
 ./firmware/build.sh dev | seengate | sim        # file hex nằm trong .tmp/build-<tên>/
 ```
-Lần build cuối (2026-12-20, v0.7.0, `arduino-cli compile -b arduino:avr:mega:cpu=atmega2560 --warnings all`):
-flash 59.634 B / 253.952 B (23%), RAM toàn cục 4.755 B / 8.192 B (58%) — cả 2 biến thể dev và SEENGATE thật
+Lần build cuối (2026-12-21, v0.8.0, `arduino-cli compile -b arduino:avr:mega:cpu=atmega2560 --warnings all`):
+flash 61.296 B / 253.952 B (24%), RAM toàn cục 4.839 B / 8.192 B (59%) — cả 2 biến thể dev và SEENGATE thật
 (F_CPU 14,7456 MHz). Không cảnh báo trong code của mình; không dùng `String` ở đâu trong `firmware/seengate/`.
 
 Build thủ công. Thư viện: `Ethernet` (≥2.0, tự nhận W5500), `SD`, `SPI`, `Wire`. Tất cả đều có sẵn trong Arduino IDE.
@@ -216,30 +216,56 @@ Mỗi trụ có một cửa sổ đối soát:
 - Xem biên bản: `GET /api/v1/devices/{code}/reconciliation`.
 - Đánh dấu đã xử lý: `POST /api/v1/devices/{code}/reconciliation/{id}/resolve {"note":"..."}`. Payload bị cách ly có endpoint tương tự `/quarantine/{id}/resolve`.
 
-**Lớp 2-3 — giao dịch BÙ (từ firmware 0.7.0, CLAUDE.md §14 mục 11.2/14.13)**
+**Ngưỡng làm tròn — KHÔNG bù sai số đo (firmware 0.8.0, CLAUDE.md §14.15 mục 1):** màn hình trụ làm tròn 0,01 L
+nhưng đồng hồ tổng đo theo mL, nên mỗi giao dịch chốt có vài mL lệch KHÔNG PHẢI mất tiền (dữ liệu thật: 16 mL / 2
+giao dịch, 1 mL / 1 giao dịch). `withinRoundingBudget(w, diffMl)` (`fw_logic.h`/`.cpp`) so `|diffMl|` với
+`RECON_ROUNDING_ML_PER_SALE(20) × w.sales` — NGƯỠNG RIÊNG, độc lập với `RECON_TOL_*` ở trên (dung sai đó dành cho
+biên bản đối soát, chỉ +5 mL/giao dịch, có thể bị sai số làm tròn thật vượt qua nếu nhiều giao dịch nhỏ dồn 1 cửa
+sổ). Gọi trước `commitGapFill()` ở cả `gapCheckNow()` (nhánh "immediate") và `closeWindow()` (nhánh `DOWNTIME_GAP`
+"boot") — trong ngưỡng thì chỉ log, không tạo giao dịch bù (do đó cũng không có Telegram), không ảnh hưởng tới
+việc gửi biên bản đối soát bình thường. Tính lại từ `w.sales`/`diffMl` hiện có mỗi lần gọi (không có "dư tích
+luỹ" riêng) nên không cộng dồn sai số qua nhiều cửa sổ — cửa sổ mới luôn mở lại bằng `startTotal` = đồng hồ tổng
+VỪA đọc được.
+
+**Lớp 2-3 — giao dịch BÙ (firmware 0.7.0, CLAUDE.md §14 mục 11.2/14.13/14.14)**
 
 Gặp lệnh 3 trả lời "vừa xong" (`x2`) nhưng tiền/lít toàn `;` (giao dịch vừa hiển thị bị xoá vì giao dịch mới bắt
 đầu trước khi master kịp đọc, CLAUDE.md §14 mục 8) — hoặc đồng hồ tổng vẫn lệch NGAY sau một lần chốt bình
-thường (double-miss) — firmware đọc đồng hồ tổng **NGAY**, không đợi cửa sổ 15 phút:
+thường (double-miss) — firmware đọc đồng hồ tổng **NGAY**, không đợi cửa sổ 15 phút. Một trụ KHÔNG hiển thị gì
+cả sau khi mất điện (bơm xong rồi màn hình đã về rảnh) vẫn được bù, chỉ chậm hơn: nhánh `DOWNTIME_GAP` trong
+`closeWindow()` (lịch đóng cửa sổ định kỳ, sau khi trụ đã có ít nhất 1 lần đọc bình thường kể từ boot) cũng gọi
+`commitGapFill(..., "boot")`.
 
 - Giá/khối lượng tham khảo lấy từ ảnh chụp lần đọc "đang bơm" (`status[1]='8'`) gần nhất còn nhớ của trụ đó
-  (`last18`); khối lượng THẬT của giao dịch bù = chênh đồng hồ tổng (chính xác hơn, vì đồng hồ có độ phân giải
-  1 mL còn màn hình lệnh 3 chỉ có 2 số lẻ).
-- Ảnh chụp đó đi kèm làm **metadata của CHÍNH giao dịch bù** (`"gapFill":true,"gapMeta":{"lastActiveAmount":...,
-  "lastActiveVolume":...}`) — KHÔNG tạo giao dịch riêng. Backend hiện tại đọc field nào biết field đó, 2 field
-  thêm này bị bỏ qua vô hại (forward-compatible) — muốn lưu/hiện riêng cần một migration backend, CHƯA làm.
-- Cửa sổ đối soát được cộng dồn lít của giao dịch bù (như một giao dịch bình thường) nên lần đóng cửa sổ 15 phút
-  kế tiếp không báo lại đúng phần đã bù.
-- Đồng hồ tổng tụt (RESET) khi đang kiểm tra ngay sau x2: KHÔNG bù (không đủ cơ sở suy lượng đã bơm), chỉ ghi log.
-- Test minh hoạ đúng 1 kịch bản capture thật: `firmware/test/test_integration.cpp`,
-  `replay_capture_20261219_double_sale_with_wiped_first_txn`.
+  (`last18`) khi có; nếu chưa từng thấy trụ "đang bơm" trong phiên này (vd phát hiện ngay lúc boot) thì dùng giá
+  đọc được lúc khởi động (`bootPrice`) — khối lượng THẬT của giao dịch bù luôn là chênh đồng hồ tổng (chính xác
+  hơn ảnh chụp, vì đồng hồ có độ phân giải 1 mL còn màn hình lệnh 3 chỉ có 2 số lẻ).
+- Ảnh chụp "đang bơm" (khi có) đi kèm làm **metadata của CHÍNH giao dịch bù** (`"gapFill":true,"gapReason":
+  "immediate"|"boot","gapMeta":{"lastActiveAmount":...,"lastActiveVolume":...}`) — KHÔNG tạo giao dịch riêng.
+  Backend (từ V7, §14.14) đọc và lưu các field này; `deviceTxId` dùng chung bộ đếm seq với giao dịch thường nên
+  không bao giờ trùng/gộp. Giao dịch bù còn kích cảnh báo Telegram NGAY (không đợi gộp 15 phút như
+  `DeviceAlertMonitor`) — xem backend §14.14 mục 3.
+- Cửa sổ đối soát được cộng dồn lít của giao dịch bù (như một giao dịch bình thường) nên lần đóng cửa sổ kế tiếp
+  không báo lại đúng phần đã bù.
+- Đồng hồ tổng tụt (RESET) khi đang kiểm tra: KHÔNG bù (không đủ cơ sở suy lượng đã bơm), chỉ ghi log.
+- Mọi dữ liệu ghi SD trước khi chốt giao dịch BÙ hay thường đều được ĐỌC LẠI để tự xác nhận đã thật sự nằm trên
+  thẻ (`verifyWritten()` trong `txqueue.cpp`) — `File::close()` của thư viện SD tự `sync()` nhưng trả về `void`,
+  không có cách nào qua API biết `sync()` có thành công không; xem CLAUDE.md §14.14 mục 1.
+- Test minh hoạ 3 kịch bản: `firmware/test/test_integration.cpp` —
+  `replay_capture_20261219_double_sale_with_wiped_first_txn` (capture thật, lý do "immediate"),
+  `reboot_mid_window_recovers_hidden_sale_as_gap_fill_txn` (mất điện, vẫn còn giao dịch hiện trên màn hình),
+  `reboot_with_no_displayed_sale_still_recovers_gap_via_scheduled_close` (mất điện, không còn gì hiển thị, lý
+  do "boot"), `silent_sd_corruption_detected_by_readback_not_acked_early` (SD ghi lỗi âm thầm).
+  Ngưỡng làm tròn: `replay_real_rounding_noise_94450_vs_94466_no_gap_fill`,
+  `replay_real_rounding_noise_13706_vs_137061_no_gap_fill` (đúng 2 số liệu thật, 0 giao dịch bù),
+  `rounding_noise_breaches_old_recon_tolerance_but_not_new_rounding_budget` (chứng minh ngưỡng mới thật sự cần
+  thiết, không chỉ trùng với dung sai đối soát cũ).
 
 **Chưa làm**
 
 - Số đếm riêng (`PUMP_HAS_COUNTER`) đang tắt vĩnh viễn: lệnh 7 giả thuyết cũ (số đếm) THỰC RA là đồng hồ tổng
   (CLAUDE.md §14) — hạ tầng số đếm vẫn còn (`reconcile()` biết xử lý khi có), nhưng CHƯA có ứng viên lệnh nào
   khác để bật lên. Nếu tìm được lệnh số đếm thật: số đếm tăng nhiều hơn số giao dịch đã chốt cũng tính là `MISSING`.
-- Backend CHƯA đọc/lưu riêng `gapFill`/`gapMeta` của giao dịch bù (xem mục trên).
 - Tắt hẳn đối soát: `EXTRA="-DPUMP_HAS_TOTALIZER=0"`.
 
 ## Logic chốt giao dịch / chống trùng

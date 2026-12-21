@@ -104,6 +104,56 @@ class DeviceTransactionNormalizerTest {
         assertThat(oldClock.notes()).anyMatch(n -> n.contains("implausible"));
     }
 
+    // ---------- Giao dịch BÙ (firmware 0.7.0+, CLAUDE.md §14 mục 12/14.13) ----------
+    @Test
+    void gapFillTransactionKeepsReasonAndMetadata() throws Exception {
+        var a = accepted("""
+            {"pumpCode":"1","dispenser":"01","unitPrice":50000,"volume":16.705,"amount":835250,
+             "gapFill":true,"gapReason":"immediate","gapMeta":{"lastActiveAmount":835000,"lastActiveVolume":16.70}}""");
+        var tx = a.transaction();
+        assertThat(tx.gapFill()).isTrue();
+        assertThat(tx.gapReason()).isEqualTo("immediate");
+        assertThat(tx.gapMetaAmount()).isEqualByComparingTo("835000");
+        assertThat(tx.gapMetaVolume()).isEqualByComparingTo("16.70");
+        // Vẫn là 1 giao dịch bình thường về mặt nhận dạng/chống trùng — không có field riêng nào khác đi.
+        assertThat(tx.amount()).isEqualByComparingTo("835250");
+    }
+
+    @Test
+    void gapFillWithoutMetaIsStillAccepted() throws Exception {   // phát hiện lúc boot, chưa từng thấy "đang bơm"
+        var a = accepted("""
+            {"pumpCode":"9","dispenser":"01","unitPrice":50000,"volume":10,"amount":500000,
+             "gapFill":true,"gapReason":"boot"}""");
+        var tx = a.transaction();
+        assertThat(tx.gapFill()).isTrue();
+        assertThat(tx.gapReason()).isEqualTo("boot");
+        assertThat(tx.gapMetaAmount()).isNull();
+        assertThat(tx.gapMetaVolume()).isNull();
+    }
+
+    @Test
+    void normalTransactionDefaultsGapFillToFalse() throws Exception {
+        var a = accepted("{\"pumpCode\":\"1\",\"dispenser\":\"01\",\"unitPrice\":20000,\"volume\":1,\"amount\":20000}");
+        assertThat(a.transaction().gapFill()).isFalse();
+        assertThat(a.transaction().gapReason()).isNull();
+    }
+
+    @Test
+    void gapReasonIsTruncatedAndMetaIgnoredWhenGapFillFalse() throws Exception {
+        // gapFill không phải true (hoặc thiếu) -> bỏ qua gapReason/gapMeta dù client có gửi kèm (payload sai quy ước).
+        var a = accepted("""
+            {"pumpCode":"1","dispenser":"01","unitPrice":1,"volume":1,"amount":1,
+             "gapReason":"should-be-ignored","gapMeta":{"lastActiveAmount":1,"lastActiveVolume":1}}""");
+        assertThat(a.transaction().gapFill()).isFalse();
+        assertThat(a.transaction().gapReason()).isNull();
+        assertThat(a.transaction().gapMetaAmount()).isNull();
+
+        var long_ = accepted("{\"pumpCode\":\"2\",\"dispenser\":\"01\",\"unitPrice\":1,\"volume\":1,\"amount\":1,"
+            + "\"gapFill\":true,\"gapReason\":\"" + "x".repeat(40) + "\"}");
+        assertThat(long_.transaction().gapReason()).hasSize(DeviceTransactionNormalizer.GAP_REASON_MAX);
+        assertThat(long_.notes()).anyMatch(n -> n.contains("gapReason truncated"));
+    }
+
     @Test
     void rejectsOnlyWhatCannotBeASale() throws Exception {
         assertThat(run("[]")).isInstanceOf(Rejected.class);

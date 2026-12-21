@@ -91,10 +91,8 @@ size_t buildTxnJson(char* out, size_t len, const char* stationCode, uint8_t disp
   return (n > 0 && n < (int)len) ? (size_t)n : 0;
 }
 
-bool buildGapTxn(uint32_t gapMl, const PumpTxn& last18, PumpTxn& gap) {
-  if (gapMl == 0) return false;
-  uint32_t price = derivePrice(last18);
-  if (price == 0) return false;
+bool buildGapTxn(uint32_t gapMl, uint32_t price, PumpTxn& gap) {
+  if (gapMl == 0 || price == 0) return false;
   gap = PumpTxn{};
   gap.decimals = TXN_VOLUME_DECIMALS;
   gap.volumeRaw = (gapMl + 5) / 10;   // mL -> centilít (TXN_VOLUME_DECIMALS=2), làm tròn nửa lên
@@ -107,16 +105,22 @@ bool buildGapTxn(uint32_t gapMl, const PumpTxn& last18, PumpTxn& gap) {
 }
 
 size_t buildGapTxnJson(char* out, size_t len, const char* stationCode, uint8_t dispenser, uint32_t seq,
-                       const char* fuelName, uint32_t unitPrice, const PumpTxn& gap, const PumpTxn& last18,
-                       const char* finishedIso) {
-  char txid[40], volume[16], metaVolume[16], finished[32];
+                       const char* fuelName, uint32_t unitPrice, const PumpTxn& gap, const char* reason,
+                       const PumpTxn* last18, const char* finishedIso) {
+  char txid[40], volume[16], metaVolume[96], finished[32];
   int k = formatTxId(txid, sizeof txid, stationCode, dispenser, seq);
   if (k <= 0 || k >= (int)sizeof txid) return 0;
   uint32_t vol; uint8_t dec;
   roundVolume(gap.volumeRaw, gap.decimals, vol, dec);
   formatScaled(vol, dec, volume, sizeof volume);
-  roundVolume(last18.volumeRaw, last18.decimals, vol, dec);
-  formatScaled(vol, dec, metaVolume, sizeof metaVolume);
+  metaVolume[0] = 0;
+  if (last18) {
+    char v[16];
+    roundVolume(last18->volumeRaw, last18->decimals, vol, dec);
+    formatScaled(vol, dec, v, sizeof v);
+    snprintf_P(metaVolume, sizeof metaVolume, PSTR(",\"gapMeta\":{\"lastActiveAmount\":%lu,\"lastActiveVolume\":%s}"),
+               (unsigned long)last18->amount, v);
+  }
   if (finishedIso) {
     k = snprintf_P(finished, sizeof finished, PSTR("\"%s\""), finishedIso);
     if (k <= 0 || k >= (int)sizeof finished) return 0;
@@ -126,9 +130,9 @@ size_t buildGapTxnJson(char* out, size_t len, const char* stationCode, uint8_t d
   int n = snprintf_P(out, len,
       PSTR("{\"stationId\":\"%s\",\"dispenser\":\"%02u\",\"pumpCode\":\"%lu\",\"deviceTxId\":\"%s\","
            "\"fuelType\":\"%s\",\"unitPrice\":%lu,\"volume\":%s,\"amount\":%lu,\"finishedAt\":%s,"
-           "\"gapFill\":true,\"gapMeta\":{\"lastActiveAmount\":%lu,\"lastActiveVolume\":%s}}"),
+           "\"gapFill\":true,\"gapReason\":\"%s\"%s}"),
       stationCode, dispenser, (unsigned long)seq, txid, fuelName, (unsigned long)unitPrice, volume,
-      (unsigned long)gap.amount, finished, (unsigned long)last18.amount, metaVolume);
+      (unsigned long)gap.amount, finished, reason, metaVolume);
   return (n > 0 && n < (int)len) ? (size_t)n : 0;
 }
 
@@ -235,6 +239,12 @@ ReconResult reconcile(const ReconWindow& w, uint32_t endTotal, bool hasCount, ui
 
 bool reconShouldReport(const ReconWindow& w, const ReconResult& r) {
   return r.status != ReconStatus::Ok || w.index % RECON_SNAPSHOT_EVERY == 0;
+}
+
+bool withinRoundingBudget(const ReconWindow& w, int32_t diffMl) {
+  uint32_t absDiff = diffMl < 0 ? (uint32_t)(-diffMl) : (uint32_t)diffMl;
+  uint32_t budget = (uint32_t)RECON_ROUNDING_ML_PER_SALE * ((uint32_t)w.sales + 1);
+  return absDiff <= budget;
 }
 
 const char* reconStatusName(ReconStatus s) {

@@ -21,6 +21,7 @@ class File {
   int read();
   int read(void* buf, size_t n);
   size_t write(const uint8_t* buf, size_t n);
+  uint32_t size();
   void close();
 
  private:

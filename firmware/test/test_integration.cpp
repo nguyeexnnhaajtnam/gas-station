@@ -204,6 +204,23 @@ TEST(power_cut_before_seq_saved_recommits_same_txid_after_reboot) {
   if (tx.size() >= 3) CHECK_EQ(tx[1].txid, tx[2].txid);   // ... với cùng txid -> backend bỏ trùng
 }
 
+// close() của thư viện SD tự sync() trước khi đóng NHƯNG trả về void -> không cách nào biết sync() có thành
+// công không qua API đó. FileQueue::enqueue() đọc lại để tự xác nhận — test này mô phỏng ĐÚNG lỗ hổng: close()
+// "thành công" nhưng dữ liệu trên thẻ thực ra sai (thẻ rút ra / lỗi ghi giữa chừng, không có cách nào báo qua API).
+TEST(silent_sd_corruption_detected_by_readback_not_acked_early) {
+  freshCard();
+  boot();
+  run(2000);
+  fake::sdCorruptNextWrite = true;    // lần ghi /Q kế tiếp sẽ "đóng file" bình thường nhưng nội dung trên thẻ sai
+  sale(1, 1000);                      // 20.000 đ — nội bộ sale() đã chạy đủ lâu để vòng quét sau kịp tự thử lại
+  run(1000);
+  CHECK(fake::logCount("LOI ghi SD") >= 1);   // phát hiện ngay, KHÔNG coi là đã lưu
+  CHECK_EQ(fake::server().storedTx.size(), (size_t)1);   // lần thử lại (vòng quét kế) thành công, đúng 1 giao dịch
+  auto tx = txPosts();
+  CHECK_EQ(tx.size(), (size_t)1);
+  if (!tx.empty()) CHECK_EQ(fake::jsonField(tx[0].body, "amount"), std::string("20000"));
+}
+
 // ==================================================================== 3. lỡ giao dịch (double-miss)
 // Lớp 2-3 của §7b (commitReconstructed, cờ "reconstructed") CHƯA CÓ trong firmware — chờ capture. Test khẳng định
 // điều firmware HIỆN làm được: lần bơm lỡ KHÔNG mất im lặng — biên bản MISSING với độ lệch = đúng lượng lỡ.
@@ -231,31 +248,38 @@ TEST(missed_sale_between_polls_reported_as_missing) {
 }
 
 // ==================================================================== 4. reboot / mốc / bản ghi rách
-TEST(reboot_mid_window_closes_at_first_idle_with_downtime_gap) {
+// Từ khi có giao dịch BÙ (CLAUDE.md §14 mục 12/14.13): lần B (bơm lúc MASTER mất điện, không ai thấy) không còn
+// chỉ là 1 dòng trong biên bản DOWNTIME_GAP — GapCheck "immediate" bắt được NGAY sau khi C (hiện trên màn hình
+// lúc cắm lại) chốt bình thường, và B trở thành 1 giao dịch bù thật (tiền không mất, không chỉ ghi nhận lệch).
+TEST(reboot_mid_window_recovers_hidden_sale_as_gap_fill_txn) {
   freshCard();
   boot();
   run(3000);
-  sale(1, 3000);
+  sale(1, 3000);                      // A: 60.000đ, trước khi mất điện
   run(5000);
   // MASTER mất điện: không tick. Trụ vẫn bán: lần B không ai thấy, lần C còn hiện trên màn hình trụ.
   fake::pump(1).start();
   fake::advance(60000);
-  fake::pump(1).finishWith(4000);
+  fake::pump(1).finishWith(4000);     // B: 80.000đ, KHÔNG ai thấy lúc mất điện
   fake::pump(1).start();
   fake::advance(60000);
-  fake::pump(1).finishWith(1500);
+  fake::pump(1).finishWith(1500);     // C: 30.000đ, còn hiện trên màn hình lúc cắm lại
   fake::advance(5 * 60000);
   boot();
   CHECK(fake::logCount("tru 01: khoi phuc cua so doi soat") == 1);
   run(5000);
-  auto gap = reconWith("DOWNTIME_GAP", "01");
-  CHECK_EQ(gap.size(), (size_t)1);
-  if (!gap.empty()) {
-    CHECK_EQ(fake::jsonField(gap[0], "diffMl"), std::string("4000"));   // đúng lượng bơm lúc MASTER tắt mà không thấy
-    CHECK_EQ(fake::jsonField(gap[0], "afterReboot"), std::string("true"));
-    CHECK_EQ(fake::jsonField(gap[0], "sales"), std::string("2"));       // A + C (C chốt ngay sau boot)
+  CHECK(fake::logCount("BU(immediate)") >= 1);        // B được bù NGAY sau khi C chốt, không đợi đóng cửa sổ
+  CHECK_EQ(reconWith("DOWNTIME_GAP", "01").size(), (size_t)0);   // không còn lệch để báo cáo — đã bù thành giao dịch
+  auto tx = txPosts();
+  CHECK_EQ(fake::server().storedTx.size(), (size_t)3);   // A, B (bù), C — không giao dịch nào chỉ "biến mất"
+  size_t gapTxCount = 0, gapAmount = 0;
+  for (auto& p : tx) if (fake::jsonField(p.body, "gapFill") == "true") {
+    gapTxCount++;
+    gapAmount = (size_t)atol(fake::jsonField(p.body, "amount").c_str());
   }
-  CHECK_EQ(fake::server().storedTx.size(), (size_t)2);                 // A và C; B chỉ có thể thấy qua biên bản
+  CHECK_EQ(gapTxCount, (size_t)1);
+  CHECK_EQ(gapAmount, (size_t)80000);                  // đúng lượng B: 4.000 mL x 20.000đ
+  CHECK_EQ(poller::gapFillTxnCount(), (uint32_t)1);
   CHECK_EQ(reconWith("MISSING").size(), (size_t)0);
 }
 
@@ -373,6 +397,140 @@ TEST(replay_capture_20261219_double_sale_with_wiped_first_txn) {
     CHECK(fake::jsonField(all[1].body, "gapFill").empty());   // giao dịch thường, không có cờ gapFill
   }
   CHECK_EQ(reconNotOk(), (size_t)0);   // đã bù đúng -> cửa sổ không còn lệch gì thêm
+}
+
+// ==================================================================== 3b. ngưỡng làm tròn (Review v0.8 mục 1)
+// Màn hình trụ làm tròn 0,01 L nhưng đồng hồ tổng đo theo mL -> đồng hồ luôn chạy nhỉnh hơn tổng hiển thị vài mL.
+// Dữ liệu thật (2026-12-19/20): 2 giao dịch 67,98 + 26,47 L hiển thị = 94,45 L nhưng đồng hồ tổng 94,466 L (lệch
+// 16 mL); 1 giao dịch 137,06 L hiển thị nhưng đồng hồ tổng 137,061 L (lệch 1 mL). Dùng hiddenSale() để đồng hồ
+// tổng chạy nhỉnh hơn displayVolMl ĐÚNG NHƯ VẬY ngay trong lúc bơm (giống cách đồng hồ tổng thật ghi chi tiết hơn
+// màn hình) — KHÔNG dùng sale() có sẵn vì nó cố tình cho đồng hồ tổng khớp tuyệt đối với số hiển thị.
+static void saleWithRoundingNoise(uint8_t addr, uint32_t displayVolMl, uint32_t noiseMl) {
+  fake::pump(addr).start();
+  run(1500);
+  fake::pump(addr).finishWith(displayVolMl);
+  fake::pump(addr).hiddenSale(noiseMl);   // đồng hồ tổng chạy thêm noiseMl mà màn hình không hiện (làm tròn)
+  run(1500);
+}
+
+// Với đúng 2 giao dịch này, reconTolerance() CÓ SẴN (RECON_TOL_BASE_ML=30 + RECON_TOL_PER_SALE_ML=5 x 2 = 40 mL)
+// đã đủ lớn hơn 16 mL -> reconcile() tự ra Ok, gapCheckNow() không chạm nhánh Missing/DowntimeGap nào cả, log
+// "trong nguong lam tron" (withinRoundingBudget) KHÔNG in ra lần nào. Giữ test này làm bằng chứng SỐNG rằng với
+// đúng dữ liệu thật đã cho, không có giao dịch bù — còn test kế tiếp (rounding_noise_breaches_old_tolerance...)
+// mới là test chứng minh NGƯỠNG MỚI (RECON_ROUNDING_ML_PER_SALE=20) thật sự cần thiết: nó dùng ĐÚNG tỷ lệ nhiễu
+// 8 mL/giao dịch suy ra từ 16 mL / 2 giao dịch ở đây, nhưng lặp đủ nhiều giao dịch để VƯỢT dung sai đối soát cũ
+// (chỉ +5 mL/giao dịch) — khi đó nếu không có withinRoundingBudget(), gapCheckNow() đã bù giả.
+TEST(replay_real_rounding_noise_94450_vs_94466_no_gap_fill) {
+  freshCard();
+  boot();
+  run(3000);                                       // mở cửa sổ (lấy mốc) lúc rảnh
+  saleWithRoundingNoise(1, 67980, 8);               // 67,98 L hiển thị, đồng hồ tổng +8 mL do làm tròn
+  saleWithRoundingNoise(1, 26470, 8);               // 26,47 L hiển thị, đồng hồ tổng +8 mL nữa -> cộng dồn 16 mL
+  run(2000);
+  CHECK_EQ(poller::gapFillTxnCount(), (uint32_t)0);
+  for (auto& tx : txPosts()) CHECK(fake::jsonField(tx.body, "gapFill").empty());   // không giao dịch bù nào
+  run(RECON_INTERVAL_MS + 5000);                   // cả lịch đóng cửa sổ định kỳ cũng không bù/báo lệch
+  CHECK_EQ(poller::gapFillTxnCount(), (uint32_t)0);
+  CHECK_EQ(reconNotOk(), (size_t)0);               // 16 mL vẫn trong RECON_TOL_* sẵn có -> cửa sổ đóng OK bình thường
+}
+
+TEST(replay_real_rounding_noise_13706_vs_137061_no_gap_fill) {
+  freshCard();
+  boot();
+  run(3000);
+  saleWithRoundingNoise(1, 137060, 1);              // 137,06 L hiển thị, đồng hồ tổng +1 mL -> 137,061 L
+  run(2000);
+  CHECK_EQ(poller::gapFillTxnCount(), (uint32_t)0);
+  for (auto& tx : txPosts()) CHECK(fake::jsonField(tx.body, "gapFill").empty());
+  run(RECON_INTERVAL_MS + 5000);
+  CHECK_EQ(poller::gapFillTxnCount(), (uint32_t)0);
+  CHECK_EQ(reconNotOk(), (size_t)0);
+}
+
+// Chứng minh ngưỡng MỚI (RECON_ROUNDING_ML_PER_SALE=20) thật sự làm việc, không phải chỉ trùng với dung sai cũ:
+// 12 giao dịch x 8 mL nhiễu (đúng tỷ lệ 16 mL/2 giao dịch đo được thật) = 96 mL. Dung sai đối soát CŨ cho cửa sổ
+// này chỉ 30 + 5x12 = 90 mL < 96 -> nếu KHÔNG có withinRoundingBudget(), gapCheckNow() đã coi là Missing và bù
+// giả ngay lần x2 cuối. Ngưỡng MỚI 20x12 = 240 mL >> 96 -> vẫn đúng là nhiễu làm tròn, không bù.
+TEST(rounding_noise_breaches_old_recon_tolerance_but_not_new_rounding_budget) {
+  freshCard();
+  boot();
+  run(3000);
+  for (int i = 0; i < 12; i++) saleWithRoundingNoise(1, 5000, 8);   // 5,00 L/lần, +8 mL nhiễu mỗi lần
+  run(2000);
+  CHECK(fake::logCount("trong nguong lam tron") >= 1);   // withinRoundingBudget() thật sự chặn ít nhất 1 lần
+  CHECK_EQ(poller::gapFillTxnCount(), (uint32_t)0);
+  for (auto& tx : txPosts()) CHECK(fake::jsonField(tx.body, "gapFill").empty());
+}
+
+// Review v0.8.0 bổ sung (2026-12-21): withinRoundingBudget() đổi từ 20×sales sang 20×(sales+1) — lý do: sales=0
+// (CHƯA chốt được giao dịch nào trong cửa sổ — đúng tình huống bài 3: gặp ';' trước khi đọc được số nào) cho
+// ngưỡng CŨ = 0, nên về mặt CÔNG THỨC chỉ cần >0 mL là đủ bù giả. Test này giống hệt khung của bài 3
+// (`replay_capture_20261219_double_sale_with_wiped_first_txn`) — CÙNG kịch bản mất mã do ';' — nhưng đồng hồ
+// tổng chỉ lệch 5 mL (nhiễu làm tròn) thay vì 16.705 mL (lượng bị lỡ thật của bài 3): phải KHÔNG bù.
+// **Lưu ý trung thực:** ở đúng 5 mL này, `reconTolerance()` CÓ SẴN (RECON_TOL_BASE_ML=30, áp dụng bất kể sales)
+// đã đủ lớn hơn 5 mL nên `reconcile()` tự ra `Ok` — KHÔNG chạm nhánh Missing/DowntimeGap, không gọi tới
+// `withinRoundingBudget()`. Vì RECON_TOL_BASE_ML(30) > RECON_ROUNDING_ML_PER_SALE(20), ở sales=0 không có giá
+// trị diffMl nào vừa VƯỢT dung sai đối soát (>30, để tới được nhánh bù) vừa NẰM TRONG ngưỡng bù mới (<=20) — nên
+// với hằng số hiện tại, phần "+1" KHÔNG đổi hành vi quan sát được ở sales=0; nó là sửa cho ĐÚNG VỀ CÔNG THỨC
+// (không phụ thuộc ngầm vào RECON_TOL_BASE_ML vẫn luôn lớn hơn RECON_ROUNDING_ML_PER_SALE) — phòng khi
+// RECON_TOL_BASE_ML bị giảm vì lý do khác (biên bản đối soát) trong tương lai. Giữ test này để xác nhận ĐÚNG như
+// yêu cầu "sales=0, diff nhỏ -> 0 bù", dù không chứng minh được nhánh withinRoundingBudget() có chạy ở đây.
+TEST(wiped_txn_before_any_sale_tiny_rounding_noise_no_gap_fill) {
+  freshCard();
+  fake::pump(1).price = 50000;
+  fake::sdWriteFile("/SEQ/P01A.TXT", recordLine(0, 1, 100000));   // cửa sổ đã mở, mốc 100.000 mL, chưa giao dịch nào
+  fake::pump(1).totalMl = 100000 + 5;                              // chỉ 5 mL nhiễu làm tròn, KHÔNG phải lượng bị lỡ thật
+  fake::pump(1).script['3'].push_back(rawTxn(835000, 1670, "18"));   // ảnh chụp "đang bơm" cuối (giống bài 3)
+  fake::pump(1).script['3'].push_back(wipedTxn("12"));                // rồi bị xoá (';') trước khi đọc được số
+  boot();
+  run(3000);
+  CHECK(fake::logCount("giao dich bi xoa") >= 1);        // vẫn phát hiện đúng là bị xoá
+  CHECK_EQ(poller::gapFillTxnCount(), (uint32_t)0);       // 5 mL không bù (dù qua reconTolerance() hay qua budget)
+  for (auto& tx : txPosts()) CHECK(fake::jsonField(tx.body, "gapFill").empty());
+}
+
+// Kịch bản khác (CLAUDE.md §14 mục 12, đề bài "master tắt, trụ bơm 10 L, master bật lại"): trụ KHÔNG còn hiển
+// thị gì khi master bật lại (mặc định model = rảnh, tiền 0) — không có giao dịch nào để GapCheck "immediate"
+// bám theo, nên phải nhờ lịch đóng cửa sổ ĐỊNH KỲ (reconDue, đã lùi lịch sẵn từ lúc cửa sổ được khôi phục mở)
+// phát hiện DOWNTIME_GAP rồi tự bù — đường "boot" trong commitGapFill(), không có last18 nên không có metadata.
+TEST(reboot_with_no_displayed_sale_still_recovers_gap_via_scheduled_close) {
+  freshCard();
+  fake::sdWriteFile("/SEQ/P01A.TXT", recordLine(0, 1, 100000));   // cửa sổ đã mở, mốc 100.000 mL, 0 giao dịch
+  fake::pump(1).totalMl = 100000 + 10000;   // trụ đã bơm 10 L trong lúc MASTER tắt, màn hình không còn hiện gì
+  fake::pump(1).price = 50000;              // đọc được lúc boot, dùng làm giá cho giao dịch bù (không có last18)
+  boot();
+  CHECK(fake::logCount("tru 01: khoi phuc cua so doi soat") == 1);
+  run(1000);   // reconAt đã lùi lịch ở begin() -> lần rảnh ĐẦU TIÊN (vài trăm ms) đã đủ điều kiện đóng cửa sổ
+  CHECK(fake::logCount("BU(boot)") >= 1);
+  auto tx = txPosts();
+  size_t gapTxCount = 0, gapAmount = 0;
+  for (auto& p : tx) if (fake::jsonField(p.body, "gapFill") == "true") {
+    gapTxCount++;
+    gapAmount = (size_t)atol(fake::jsonField(p.body, "amount").c_str());
+    CHECK_EQ(fake::jsonField(p.body, "gapReason"), std::string("boot"));
+    CHECK(p.body.find("gapMeta") == std::string::npos);   // không có ảnh chụp "đang bơm" -> không có metadata
+  }
+  CHECK_EQ(gapTxCount, (size_t)1);
+  CHECK_EQ(gapAmount, (size_t)500000);   // 10 L x 50.000đ
+  CHECK_EQ(poller::gapFillTxnCount(), (uint32_t)1);
+}
+
+// Review v0.8.0 bổ sung: cùng khung "boot" ở trên (sales=0, cửa sổ khôi phục từ SD) nhưng đồng hồ tổng chỉ lệch
+// 5 mL (nhiễu làm tròn) thay vì 10 L thật — không được bù. Cùng lưu ý trung thực như test ở trên
+// (`wiped_txn_before_any_sale_tiny_rounding_noise_no_gap_fill`): ở 5 mL, `reconTolerance()` CÓ SẴN
+// (RECON_TOL_BASE_ML=30) đã chặn trước khi tới `withinRoundingBudget()` — phần "+1" là sửa đúng công thức
+// (không phụ thuộc ngầm RECON_TOL_BASE_ML > RECON_ROUNDING_ML_PER_SALE), không phải thứ đang chặn Ở ĐÂY.
+TEST(reboot_with_tiny_rounding_noise_at_zero_sales_no_gap_fill) {
+  freshCard();
+  fake::sdWriteFile("/SEQ/P01A.TXT", recordLine(0, 1, 100000));
+  fake::pump(1).totalMl = 100000 + 5;   // chỉ 5 mL, không phải lượng bị lỡ thật
+  fake::pump(1).price = 50000;
+  boot();
+  CHECK(fake::logCount("tru 01: khoi phuc cua so doi soat") == 1);
+  run(1000);
+  CHECK(fake::logCount("BU(boot)") == 0);
+  CHECK_EQ(poller::gapFillTxnCount(), (uint32_t)0);
+  for (auto& tx : txPosts()) CHECK(fake::jsonField(tx.body, "gapFill").empty());
 }
 
 // ==================================================================== 5. mất mạng

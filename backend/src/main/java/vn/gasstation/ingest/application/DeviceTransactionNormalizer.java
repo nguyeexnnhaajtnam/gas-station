@@ -23,7 +23,7 @@ import java.util.List;
  * (không có số tiền, không có danh tính giao dịch...) — khi đó service cách ly nguyên byte trên server.
  */
 public final class DeviceTransactionNormalizer {
-    static final int FUEL_MAX = 64, DISPENSER_MAX = 8, PUMP_CODE_MAX = 20, TX_ID_MAX = 64;
+    static final int FUEL_MAX = 64, DISPENSER_MAX = 8, PUMP_CODE_MAX = 20, TX_ID_MAX = 64, GAP_REASON_MAX = 16;
     static final ZoneOffset VIETNAM = ZoneOffset.ofHours(7);
     // Giới hạn theo cột NUMERIC trong V2__device_ingest.sql
     static final BigDecimal MAX_AMOUNT = new BigDecimal("999999999999.99");
@@ -118,8 +118,35 @@ public final class DeviceTransactionNormalizer {
             notes.add("finishedAt " + finishedAt + " implausible (device clock?) - kept, use receivedAt");
         }
 
+        // --- Giao dịch BÙ (firmware 0.7.0+, CLAUDE.md §14 mục 12/14.13) ---
+        // Gửi tới CÙNG endpoint này, không phải loại bản ghi riêng -> không có field thì gapFill mặc định false,
+        // giao dịch xử lý y hệt bình thường. gapReason do thiết bị tự đặt, không whitelist cứng ở backend.
+        boolean gapFill = Boolean.TRUE.equals(bool(body, "gapFill"));
+        String gapReason = null;
+        BigDecimal gapMetaAmount = null, gapMetaVolume = null;
+        if (gapFill) {
+            gapReason = clean(text(body, "gapReason"));
+            if (gapReason != null) gapReason = truncate(gapReason, GAP_REASON_MAX, "gapReason", notes);
+            JsonNode meta = body.get("gapMeta");
+            if (meta != null && meta.isObject()) {
+                gapMetaAmount = number(meta, "lastActiveAmount", notes);
+                gapMetaVolume = number(meta, "lastActiveVolume", notes);
+                if (gapMetaAmount != null) gapMetaAmount = scale(gapMetaAmount, 2, "gapMeta.lastActiveAmount", notes);
+                if (gapMetaVolume != null) gapMetaVolume = scale(gapMetaVolume, 3, "gapMeta.lastActiveVolume", notes);
+            }
+        }
+
         return new Accepted(new DeviceTransaction(txId, station, dispenser, pumpCode, fuel, price, volume, amount,
-            finishedAt, null), List.copyOf(notes));
+            finishedAt, null, gapFill, gapReason, gapMetaAmount, gapMetaVolume), List.copyOf(notes));
+    }
+
+    private static Boolean bool(JsonNode body, String field) {
+        JsonNode v = body.get(field);
+        if (v == null || v.isNull()) return null;
+        if (v.isBoolean()) return v.booleanValue();
+        String s = v.asText().trim();
+        return "true".equalsIgnoreCase(s) || "1".equals(s) ? Boolean.TRUE
+            : "false".equalsIgnoreCase(s) || "0".equals(s) ? Boolean.FALSE : null;
     }
 
     private static String text(JsonNode body, String field) {

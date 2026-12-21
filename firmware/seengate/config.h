@@ -4,7 +4,7 @@
 #include "board.h"
 #include "fw_logic.h"
 
-#define FW_VERSION "0.7.0"
+#define FW_VERSION "0.8.0"
 #define MAX_PUMPS 16
 
 // Backend mặc định — ghi đè bằng /HETHONG/SERVER.TXT (host|port) mà không cần build lại.

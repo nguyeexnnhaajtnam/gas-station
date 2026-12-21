@@ -31,6 +31,9 @@ bool sdWriteFile(const std::string& cardPath, const std::string& content);   // 
 bool sdReadFile(const std::string& cardPath, std::string& out);
 std::vector<std::string> sdList(const std::string& cardDir);                   // tên file (không gồm thư mục)
 extern std::string sdFailWritePrefix;      // mở-để-ghi đường dẫn bắt đầu bằng chuỗi này -> lỗi (SD hỏng)
+// Mô phỏng sync() "thành công" (close() không báo lỗi) nhưng dữ liệu trên thẻ thực ra SAI/THIẾU — đúng khoảng
+// trống mà File::close() (void, không trả lỗi) để lại. Tiêu thụ đúng 1 lần ghi FILE_WRITE kế tiếp rồi tự tắt.
+extern bool sdCorruptNextWrite;
 
 // ---------- trụ bơm giả ----------
 struct Pump {

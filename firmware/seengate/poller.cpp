@@ -18,6 +18,7 @@ struct PumpSlot {
   char ackDigit;       // "S<digit>" cho câu hỏi lệnh 3 KẾ TIẾP — xem ackDigitFor() (pump_protocol.h, [Inference §14])
   PumpTxn last18;      // ảnh chụp lần đọc "đang bơm" (status[1]='8') hợp lệ gần nhất — metadata cho giao dịch bù
   bool has18;
+  uint32_t bootPrice;  // giá đọc lúc khởi động (BootPrice) — nguồn giá DỰ PHÒNG cho giao dịch bù khi chưa có last18
 };
 
 PumpSlot slots[MAX_PUMPS + 1];
@@ -88,7 +89,12 @@ bool readIso(char* out, size_t len) {
   return true;
 }
 
-void commit(uint8_t a, const PumpTxn& t, uint32_t price) {
+// Trả false khi KHÔNG chốt được (JSON quá dài / SD lỗi) — poller.tick() dựa vào đây để KHÔNG chạy GapCheck ngay
+// sau đó: giao dịch này sẽ tự thử lại bình thường ở vòng quét sau (s.last đã về UNKNOWN); nếu GapCheck vẫn chạy,
+// nó sẽ thấy đồng hồ tổng đi trước recordedMl đúng bằng giao dịch NÀY (chưa kịp cộng vào) và BÙ NHẦM — tạo ra 2
+// giao dịch cho cùng 1 lần bơm (1 bù + 1 chốt lại bình thường ở vòng sau) thay vì chỉ 1. Lỗi tìm ra bởi
+// test/test_integration.cpp (silent_sd_corruption_detected_by_readback_not_acked_early).
+bool commit(uint8_t a, const PumpTxn& t, uint32_t price) {
   PumpSlot& s = slots[a];
   uint32_t seq = seqFor(s);
   if (price == 0) price = derivePrice(t);
@@ -98,14 +104,14 @@ void commit(uint8_t a, const PumpTxn& t, uint32_t price) {
   if (buildTxnJson(json, sizeof json, g_config.stationCode, a, seq, g_config.fuel[a], price, t,
                    timeOk ? finished : nullptr) == 0) {
     LOGF("tru %02u: JSON qua dai, bo qua", a);
-    return;
+    return false;
   }
 
   if (!txq::main.enqueue(json)) {
     // SD lỗi: KHÔNG cập nhật seq/fp; đặt lại UNKNOWN để vòng sau so fp và thử chốt lại.
     LOGF("tru %02u: LOI ghi SD, se thu lai", a);
     s.last = PUMP_ST_UNKNOWN;
-    return;
+    return false;
   }
   s.rec.seq = seq;
   s.rec.fp = t.fp;
@@ -118,20 +124,24 @@ void commit(uint8_t a, const PumpTxn& t, uint32_t price) {
   char txid[40];
   formatTxId(txid, sizeof txid, g_config.stationCode, a, seq);
   LOGF("SALE %s tien=%lu gia=%lu", txid, (unsigned long)t.amount, (unsigned long)price);
+  return true;
 }
 
-// Giao dịch BÙ (lớp 2-3): gapMl mL thiếu, suy giá từ last18 (ảnh chụp "đang bơm" cuối — đi kèm làm metadata,
-// KHÔNG tạo giao dịch riêng). Ghi SD y hệt commit() thường (SD trước, seq sau); ack '2' sau khi ghi xong.
-void commitGapFill(uint8_t a, uint32_t gapMl) {
+// Giao dịch BÙ (lớp 2-3): gapMl mL thiếu. Giá suy từ last18 (ảnh chụp "đang bơm" cuối — đi kèm làm metadata,
+// KHÔNG tạo giao dịch riêng) khi có; nếu phiên này CHƯA từng thấy trụ đang bơm (vd phát hiện ngay lúc khởi động,
+// trước khi có last18 nào) thì dùng giá đọc được lúc boot (`bootPrice`, không có metadata — CLAUDE.md §14 mục
+// 12). Ghi SD y hệt commit() thường (SD trước, seq sau); ack '2' sau khi ghi xong. `reason`: "immediate" (phát
+// hiện ngay sau x2, kể cả do ';') hoặc "boot" (phát hiện lúc khởi động, cửa sổ còn mở từ trước khi tắt).
+void commitGapFill(uint8_t a, uint32_t gapMl, const char* reason) {
   PumpSlot& s = slots[a];
-  if (!s.has18) return;
+  uint32_t price = s.has18 ? derivePrice(s.last18) : s.bootPrice;
   PumpTxn gap;
-  if (!buildGapTxn(gapMl, s.last18, gap)) return;
+  if (!buildGapTxn(gapMl, price, gap)) return;   // không last18 lẫn không giá boot -> không đủ dữ liệu, bỏ qua
   uint32_t seq = seqFor(s);
-  uint32_t price = derivePrice(s.last18);
   char finished[32];
   bool timeOk = readIso(finished, sizeof finished);
-  if (buildGapTxnJson(json, sizeof json, g_config.stationCode, a, seq, g_config.fuel[a], price, gap, s.last18,
+  const PumpTxn* meta = s.has18 ? &s.last18 : nullptr;
+  if (buildGapTxnJson(json, sizeof json, g_config.stationCode, a, seq, g_config.fuel[a], price, gap, reason, meta,
                       timeOk ? finished : nullptr) == 0) {
     LOGF("tru %02u: JSON giao dich bu qua dai, bo qua", a);
     return;
@@ -148,8 +158,11 @@ void commitGapFill(uint8_t a, uint32_t gapMl) {
   gapFillCount++;
   char txid[40];
   formatTxId(txid, sizeof txid, g_config.stationCode, a, seq);
-  LOGF("BU %s tien=%lu lit_mL=%lu gia=%lu (meta dang-bom: tien=%lu lit_raw=%lu)", txid, (unsigned long)gap.amount,
-       (unsigned long)gapMl, (unsigned long)price, (unsigned long)s.last18.amount, (unsigned long)s.last18.volumeRaw);
+  if (meta) LOGF("BU(%s) %s tien=%lu lit_mL=%lu gia=%lu (meta dang-bom: tien=%lu lit_raw=%lu)", reason, txid,
+                 (unsigned long)gap.amount, (unsigned long)gapMl, (unsigned long)price,
+                 (unsigned long)s.last18.amount, (unsigned long)s.last18.volumeRaw);
+  else LOGF("BU(%s) %s tien=%lu lit_mL=%lu gia=%lu (khong co anh chup dang-bom, dung gia luc khoi dong)", reason,
+            txid, (unsigned long)gap.amount, (unsigned long)gapMl, (unsigned long)price);
 }
 
 enum class Due : uint8_t { No, Normal, Forced };
@@ -225,6 +238,19 @@ void closeWindow(uint8_t a, uint32_t total, bool hasCount, uint32_t count, bool 
   }
   if (r.status == ReconStatus::Ok) reconOk++;
   else reconBad++;
+  // DOWNTIME_GAP = thiếu thật vắt qua lúc MASTER tắt (CLAUDE.md §14 mục 12 "lúc boot"): biên bản ở trên đã ghi
+  // lại số liệu để đối chiếu, giờ BÙ LUÔN bằng giao dịch (không chỉ báo cáo suông) — xem commitGapFill().
+  // Gọi SAU khi mốc mới đã chốt (end/reconOpen bên dưới) nên không cần reconAddSale vào w (cửa sổ cũ sắp bỏ).
+  if (r.status == ReconStatus::DowntimeGap && r.diffMl > 0) {
+    // Sai số làm tròn (màn hình 0,01 L vs đồng hồ tổng theo mL) -> không đủ để bù, không Telegram. Không ảnh
+    // hưởng biên bản đối soát đã gửi ở trên: chỉ chặn GIAO DỊCH bù, không chặn log/báo cáo.
+    if (withinRoundingBudget(w, r.diffMl)) {
+      LOGF("tru %02u: lech %ld mL qua luc MASTER tat trong nguong lam tron (%u gd) - bo qua, khong bu", a,
+           (long)r.diffMl, w.sales);
+    } else {
+      commitGapFill(a, (uint32_t)r.diffMl, "boot");
+    }
+  }
   reconOpen(w, w.index + 1, end, count, now, forced);
   saveRecord(a);   // mốc mới + windowIndex mới bền qua reboot
 }
@@ -261,8 +287,13 @@ void gapCheckNow(uint8_t a, uint32_t total) {
     return;
   }
   if ((r.status == ReconStatus::Missing || r.status == ReconStatus::DowntimeGap) && r.diffMl > 0) {
+    if (withinRoundingBudget(w, r.diffMl)) {
+      LOGF("tru %02u: lech %ld mL ngay sau x2 trong nguong lam tron (%u gd) - bo qua, khong bu", a,
+           (long)r.diffMl, w.sales);
+      return;
+    }
     LOGF("tru %02u: phat hien thieu %ld mL ngay sau x2 - bu luon, khong doi 15 phut", a, (long)r.diffMl);
-    commitGapFill(a, (uint32_t)r.diffMl);
+    commitGapFill(a, (uint32_t)r.diffMl, "immediate");
   }
 }
 }  // namespace
@@ -303,8 +334,10 @@ void tick() {
       if (r == BusResult::Busy) return;
       lastFrameEnd = millis();
       uint32_t price;
-      if (r == BusResult::Ok && parsePrice(bus.payload(), bus.payloadLen(), price))
+      if (r == BusResult::Ok && parsePrice(bus.payload(), bus.payloadLen(), price)) {
+        slots[bootAddr].bootPrice = price;   // dự phòng cho giao dịch bù phát hiện lúc boot, trước khi có last18
         LOGF("tru %02u: khoi dong - gia %lu", bootAddr, (unsigned long)price);
+      }
       bus.request(bootAddr, CMD_READ_TOTAL);
       phase = Phase::BootTotal;
       return;
@@ -463,8 +496,8 @@ void tick() {
       lastFrameEnd = millis();
       uint32_t price = 0;
       if (!(r == BusResult::Ok && parsePrice(bus.payload(), bus.payloadLen(), price))) price = 0;  // -> tính từ tiền/lit
-      commit(addr, pending, price);
-      // Đọc đồng hồ tổng NGAY sau MỌI x2 (§14 mục 11.2) — không đợi lịch đóng cửa sổ 15 phút của afterTxn().
+      if (!commit(addr, pending, price)) { next(); return; }   // chốt lỗi -> tự thử lại vòng sau, KHÔNG GapCheck
+      // Đọc đồng hồ tổng NGAY sau MỌI x2 chốt được (§14 mục 11.2) — không đợi lịch đóng cửa sổ 15 phút của afterTxn().
       bus.request(addr, CMD_READ_TOTAL);
       phase = Phase::GapCheck;
       return;

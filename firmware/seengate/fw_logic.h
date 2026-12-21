@@ -79,6 +79,22 @@ size_t buildRequestHeader(char* out, size_t len, const char* path, const char* h
 #ifndef RECON_MINOR_DROP_ML
 #define RECON_MINOR_DROP_ML    1000  // 1 L
 #endif
+// [Verified 2026-12-20, dữ liệu thật]: màn hình trụ làm tròn 0,01 L nhưng đồng hồ tổng đo theo mL -> mỗi giao
+// dịch chốt có vài mL sai số làm tròn, CỘNG DỒN trong cửa sổ (67,98 + 26,47 = 94,45 L hiển thị vs đồng hồ tổng
+// 94,466 L -> lệch 16 mL / 2 giao dịch; 137,06 vs 137,061 -> lệch 1 mL / 1 giao dịch). Đây KHÔNG phải mất tiền,
+// không được tạo giao dịch bù (và do đó không có Telegram, vì alert chỉ bắn khi có giao dịch gapFill thật).
+// Ngưỡng = RECON_ROUNDING_ML_PER_SALE x (w.sales + 1) — cộng thêm 1 (không phải nhân thẳng w.sales) vì ngay cả
+// w.sales=0 (gặp ';' trước khi chốt được giao dịch nào, hoặc cửa sổ "boot" chưa có sale nào) vẫn có sẵn MỘT giao
+// dịch "nền" đang được đối soát (chính giao dịch/khoảng thời gian đang xét) mang sai số làm tròn y hệt mọi giao
+// dịch khác — để ngưỡng = 0 ở đúng lúc sales=0 từng khiến vài mL nhiễu làm tròn (vd đồng hồ tổng lệch nhẹ ngay
+// lúc boot, trước khi có giao dịch nào) sinh giao dịch bù vài trăm đồng + Telegram giả [sửa 2026-12-21, review
+// v0.8.0 bổ sung]. Tính MỚI từ w.sales hiện có mỗi lần gọi (xem withinRoundingBudget) -> không có biến "dư tích
+// luỹ" riêng nào mang sang cửa sổ sau: cửa sổ mới luôn mở lại bằng mốc đồng hồ tổng ĐỌC ĐƯỢC lúc đó (reconOpen
+// gọi với startTotal=end, không phải startTotal cũ cộng phần dư bị bỏ qua) -> phần dư không tích luỹ qua nhiều
+// cửa sổ thành bù giả.
+#ifndef RECON_ROUNDING_ML_PER_SALE
+#define RECON_ROUNDING_ML_PER_SALE 20   // mL/giao dịch
+#endif
 
 struct ReconWindow {
   bool open;
@@ -120,6 +136,10 @@ uint32_t reconTolerance(const ReconWindow& w, bool forcedClose);
 ReconResult reconcile(const ReconWindow& w, uint32_t endTotal, bool hasCount, uint32_t endCount, bool forcedClose);
 // Có gửi biên bản lên server không: mọi kết quả lệch/reset; KHỚP thì cứ RECON_SNAPSHOT_EVERY cửa sổ gửi 1 lần.
 bool reconShouldReport(const ReconWindow& w, const ReconResult& r);
+// |diffMl| <= RECON_ROUNDING_ML_PER_SALE * (w.sales + 1) -> sai số làm tròn, không đủ để bù (gọi trước
+// commitGapFill ở poller.cpp, cả nhánh "immediate" lẫn "boot"; không chặn việc gửi biên bản đối soát bình
+// thường). +1 để sales=0 vẫn có một ngăn làm tròn cơ bản, không phải ngưỡng 0.
+bool withinRoundingBudget(const ReconWindow& w, int32_t diffMl);
 const char* reconStatusName(ReconStatus s);
 // Body POST /api/v1/ingest/reconciliation. reconId = <station>-<trụ>-W<windowIndex> (idempotent, không phụ thuộc số liệu).
 size_t buildReconJson(char* out, size_t len, const char* stationCode, uint8_t dispenser, const ReconWindow& w,
@@ -131,14 +151,17 @@ size_t buildReconJson(char* out, size_t len, const char* stationCode, uint8_t di
 // ảnh chụp đó đi kèm làm METADATA của CHÍNH giao dịch bù (không tạo giao dịch riêng, xem buildGapTxnJson).
 // gapMl phải là kết quả reconcile() Missing/DowntimeGap với diffMl > 0 — gọi ở poller.cpp, KHÔNG gọi khi Reset
 // (đồng hồ tụt: có thể mất điện/lỗi khác, không đủ cơ sở suy ra lượng đã bơm — chỉ ghi sự kiện, không bù).
-// false nếu không đủ dữ liệu để suy giá (last18 không có lít, hoặc gapMl = 0).
-bool buildGapTxn(uint32_t gapMl, const PumpTxn& last18, PumpTxn& gap);
-// JSON gửi backend cho giao dịch bù — cùng field như buildTxnJson + "gapFill":true và ảnh chụp lần "đang bơm"
-// cuối (last18) làm metadata. Backend HIỆN CHƯA đọc/lưu riêng 2 field thêm này (bị bỏ qua, không gây lỗi —
-// forward-compatible); muốn hiện trên UI/DB cần một migration backend riêng, CHƯA làm ở đợt này.
+// price (đ/L) do người gọi tự suy: từ ảnh chụp "đang bơm" cuối (derivePrice(last18)) khi có, hoặc từ giá đọc
+// được lúc khởi động (lệnh 4) khi chưa từng thấy trụ đang bơm trong phiên này (gap phát hiện ngay lúc boot,
+// trước khi có last18 nào — CLAUDE.md §14 mục 12). false nếu gapMl = 0 hoặc price = 0 (không đủ dữ liệu).
+bool buildGapTxn(uint32_t gapMl, uint32_t price, PumpTxn& gap);
+// JSON gửi backend cho giao dịch bù — cùng field như buildTxnJson + "gapFill":true, "gapReason" ("wiped" | "boot"
+// | ...) và, nếu có ảnh chụp "đang bơm" cuối (last18 != nullptr), thêm metadata lần đọc đó. Backend HIỆN CHƯA
+// đọc/lưu riêng các field thêm này (bị bỏ qua, không gây lỗi — forward-compatible); muốn hiện trên UI/DB cần
+// một migration backend riêng, CHƯA làm ở đợt này.
 size_t buildGapTxnJson(char* out, size_t len, const char* stationCode, uint8_t dispenser, uint32_t seq,
-                       const char* fuelName, uint32_t unitPrice, const PumpTxn& gap, const PumpTxn& last18,
-                       const char* finishedIso);
+                       const char* fuelName, uint32_t unitPrice, const PumpTxn& gap, const char* reason,
+                       const PumpTxn* last18, const char* finishedIso);
 
 // ---------- Bản ghi bền mỗi trụ trên SD (/SEQ/PxxA|B.TXT) ----------
 struct PumpRecord {

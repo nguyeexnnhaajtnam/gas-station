@@ -768,9 +768,8 @@ chỉ chậm hơn so với việc tái dựng giao dịch ngay lập tức (lớ
   `;` (không đọc được số nào — `peekStatus()` vẫn đọc được 2 ký tự trạng thái dù `parseTxn()` đã từ chối cả
   khung), hoặc (b) SAU MỌI lần chốt x2 bình thường (double-miss ngay trong lúc xử lý). Không đợi cửa sổ 15 phút.
   Giá/metadata suy từ ảnh chụp lần đọc "đang bơm" (status[1]='8') gần nhất còn nhớ (`last18` mỗi trụ) — gửi KÈM
-  trong JSON của CHÍNH giao dịch bù (`"gapFill":true,"gapMeta":{...}`), KHÔNG tạo giao dịch riêng. Backend HIỆN
-  CHƯA đọc 2 field thêm này (bị bỏ qua vô hại — `DeviceTransactionNormalizer` chỉ lấy field nó biết) — muốn hiện
-  trên UI/DB cần một migration + cập nhật normalizer riêng, CHƯA làm ở đợt này.
+  trong JSON của CHÍNH giao dịch bù (`"gapFill":true,"gapMeta":{...}`), KHÔNG tạo giao dịch riêng. Backend đã
+  đọc/lưu 2 field này từ §14.14 (V7, 2026-12-20) — lúc viết đoạn này (0.7.0, mục trên) còn bỏ qua, xem lịch sử.
   Test replay đúng kịch bản capture_20261219_162013.txt (`test/test_integration.cpp`,
   `replay_capture_20261219_double_sale_with_wiped_first_txn`): lần 1 (835.000đ/16,70 L hiển thị cuối, bị xoá)
   → bù đúng 16,705 L (835.250đ, từ chênh đồng hồ tổng) kèm metadata lần "đang bơm" cuối; lần 2 (590.000đ/11,80 L)
@@ -801,3 +800,197 @@ chỉ chậm hơn so với việc tái dựng giao dịch ngay lập tức (lớ
 - **Log raw khi ack chuyển sang trạng thái đặc biệt (7/9)** — `poller.cpp` (`ackIfNotPendingCommit()`): log
   `trangThai`/tiền/lít thô ngay lúc chuyển ack, để đợt capture sau tự bắt được "Total+9" nếu nó xảy ra thật
   (§14.12 mục 5) — không cần code riêng cho tình huống đó, cơ chế ack-echo chung đã tự xử lý.
+
+### 14.14. Review tiếp theo (2026-12-20, cùng ngày) — đối chiếu `docs/PROTOCOL_CAPTURE_2026-12-19.md`, 3 mục trước
+phần cứng
+
+Đối chiếu file capture gốc (giờ đã có trong repo) với §14.1-14.11: khớp hoàn toàn, không phát hiện sai lệch.
+§14.12/14.13 (viết từ nội dung chú nhắn trực tiếp, chưa có file) cũng khớp đúng mục 5d/5e/5f/6b của file thật.
+
+- **1. SD write có thật sự nằm trên thẻ trước khi ack không?** Đọc mã nguồn thư viện SD (`utility/SdFile.cpp`):
+  `SdFile::close()` tự gọi `sync()` TRƯỚC khi đóng (flush cache ra thẻ thật) — xác nhận bằng mã nguồn, không
+  phải đoán. NHƯNG `File::close()` của Arduino SD (lớp bọc ngoài) là `void`, BỎ QUA kết quả `sync()` — API công
+  khai không có cách nào biết `sync()` có thành công hay không (giới hạn thật của thư viện, không sửa được từ
+  phía gọi). → Thêm bước ĐỌC LẠI để tự xác nhận: `verifyWritten()` (`txqueue.cpp`) so khớp nguyên văn file vừa
+  ghi; áp dụng cho cả `FileQueue::enqueue()` (giao dịch) và `txq::savePumpRecord()` (seq/cửa sổ). Phát hiện được
+  cả trường hợp `sync()` thất bại âm thầm (rút thẻ/lỗi ghi giữa chừng) mà `close()` không báo. Test mô phỏng
+  đúng lỗ hổng đó: `test/host/fake_hw.cpp` (`sdCorruptNextWrite` — "đóng file" bình thường nhưng nội dung trên
+  thẻ sai), `test_integration.cpp` (`silent_sd_corruption_detected_by_readback_not_acked_early`) — phát hiện
+  ngay, KHÔNG ack, tự thử lại vòng sau, không mất không trùng.
+  **Bug tìm được khi viết test này:** `WaitPrice` gọi `GapCheck` NGAY SAU `commit()` bất kể `commit()` có chốt
+  được hay không — khi SD lỗi (giao dịch sẽ tự thử lại vòng sau), đồng hồ tổng ĐÃ chạy qua mà `recordedMl` CHƯA
+  kịp cộng (vì chốt lỗi) → `GapCheck` tưởng thiếu thật, BÙ NHẦM, rồi vòng sau chốt lại bình thường nữa = 2 giao
+  dịch cho cùng 1 lần bơm. Sửa: `commit()` trả `bool`; `WaitPrice` chỉ gọi `GapCheck` khi `commit()` THÀNH CÔNG.
+- **2. Lưu totalizer cuối + đối soát lúc boot, test "bơm 10 L lúc mất điện".** `ReconWindow.startTotal` (đã có
+  từ 0.6.0, lưu trong `PumpRecord`/SD) CHÍNH LÀ "totalizer cuối, cập nhật sau mỗi lần đối soát" — mỗi lần
+  `closeWindow()` đóng cửa sổ, `reconOpen()` ghi lại `startTotal = end` (giá trị totalizer VỪA đọc), nên không
+  cần thêm field mới. Việc còn thiếu là: khi phát hiện `DOWNTIME_GAP` lúc đóng cửa sổ (sau khi trụ đã có ít nhất
+  1 lần đọc bình thường kể từ boot — bắt buộc, để KHÔNG lặp lại lỗi "nuốt lít giao dịch chưa chốt" của mục boot
+  ở §14.13), giờ cũng **BÙ LUÔN bằng giao dịch** (`closeWindow()` gọi `commitGapFill(..., "boot")`), không chỉ
+  ghi biên bản đối soát như trước. Không có `last18` ở bước này thì dùng giá đọc lúc khởi động (`bootPrice`,
+  cache từ `Phase::BootPrice`) làm nguồn giá dự phòng, không có metadata (`gapMeta`) đính kèm.
+  2 test minh hoạ đúng kịch bản đề bài (`test_integration.cpp`):
+  - `reboot_mid_window_recovers_hidden_sale_as_gap_fill_txn` (viết lại từ test DOWNTIME_GAP cũ): lần bơm B lúc
+    mất điện được GapCheck "immediate" bắt NGAY sau khi lần C (hiện trên màn hình lúc cắm lại) chốt bình thường
+    — nhanh hơn, không cần đợi tới nhánh "boot" trong `closeWindow()`.
+  - `reboot_with_no_displayed_sale_still_recovers_gap_via_scheduled_close`: màn hình không còn hiện gì (mô
+    phỏng đúng "bơm 10 L rồi thôi") → không có giao dịch nào để GapCheck "immediate" bám theo → nhánh "boot"
+    trong `closeWindow()` xử lý, sinh đúng 1 giao dịch bù 10 L / 500.000đ (giá 50.000đ/L đọc lúc boot), không
+    có metadata (đúng vì không có `last18`).
+- **3. Backend: lưu `gapFill`/`gapMeta` + Telegram + không gộp giao dịch bù với giao dịch thường.**
+  - Migration `V7__device_transaction_gap_fill.sql`: thêm `gap_fill`, `gap_reason`, `gap_meta_amount`,
+    `gap_meta_volume` vào `device_transaction` — **đã chạy thật** trên Postgres dev local (`mvn spring-boot:run`,
+    log Flyway: "Migrating schema to version 7 - device transaction gap fill" → "Successfully applied 6
+    migrations... now at version v7"). App sau đó dừng ở một lỗi wiring bean — xem §14.15 mục 2 cho nguyên nhân
+    CHÍNH XÁC (không phải đoán như ghi ở đây lúc đầu): artefact build cũ còn sót lại, không phải lỗi code mới.
+  - `DeviceTransactionNormalizer` đọc `gapFill`(bool, mặc định false)/`gapReason`(cắt 16 ký tự)/`gapMeta.
+    lastActiveAmount`/`gapMeta.lastActiveVolume` — CHỈ đọc khi `gapFill=true` (payload sai quy ước gửi kèm
+    `gapReason` mà không có `gapFill:true` thì bị bỏ qua, không lưu nhầm).
+  - `IngestService`: giao dịch STORED (không phải DUPLICATE) có `gapFill=true` → bắn cảnh báo **NGAY** qua
+    `AlertChannel` (Telegram, nếu đã cấu hình `ALERTS_TELEGRAM_ENABLED`) — khác với `DeviceAlertMonitor` (gộp
+    theo chu kỳ 15 phút): đây là tín hiệu "lớp 3 vừa bị lỡ 1 lần" nên đáng báo ngay, dù tiền không mất. Log WARN
+    `event=device.gap_fill` luôn ghi dù không có kênh Telegram.
+  - **Không gộp với giao dịch thường — đúng theo THIẾT KẾ, không cần code riêng:** `deviceTxId` của giao dịch bù
+    dùng CÙNG bộ đếm `seq` mỗi trụ như giao dịch thường (`seqFor()`, `poller.cpp`) → luôn duy nhất, không bao
+    giờ trùng khoá chống trùng (`device_transaction_tx_id_uq`) với bất kỳ giao dịch nào khác. Test xác nhận:
+    `IngestServiceTest.gapFillAndNormalSaleNeverMergeEvenForSamePump` (cùng trụ, 2 txid khác nhau → 2 dòng
+    riêng) + `gapFillDuplicateDoesNotReAlert` (gửi lại cùng txid → DUPLICATE, không báo động lần 2).
+  - Lỗi Content-Type làm mất body (`IngestRawBodyFilter`, cố định từ §12.9 2026-12-06): áp dụng cho MỌI path
+    dưới `/api/v1/ingest/`, tự động che luôn endpoint giao dịch bù (cùng endpoint `/transaction`) — không cần
+    sửa gì thêm, chỉ xác nhận lại phạm vi áp dụng.
+  - Toàn bộ 152 test backend (`mvn test`) xanh sau các thay đổi trên.
+
+### 14.15. Review v0.8 (2026-12-20/21) — ngưỡng làm tròn bù giả + lỗi khởi động backend + test đầu-cuối thật
+
+- **1. Ngưỡng làm tròn — chênh bao nhiêu thì tạo giao dịch bù?** Trước review này, `gapCheckNow()` và nhánh
+  `DowntimeGap` của `closeWindow()` (`poller.cpp`) bù ngay khi `reconcile()` trả `Missing`/`DowntimeGap` với
+  `diffMl > 0` — và `reconcile()` (`fw_logic.cpp`) chỉ coi là lệch thật khi `diffMl > reconTolerance(w)`, với
+  `reconTolerance = RECON_TOL_BASE_ML(30) + RECON_TOL_PER_SALE_ML(5) × w.sales`. Dung sai này vốn dành cho
+  **biên bản đối soát** (báo cáo, không phải quyết định bù) và chỉ +5 mL/giao dịch — trong khi dữ liệu thật cho
+  thấy sai số làm tròn thật (màn hình 0,01 L, đồng hồ tổng theo mL) có thể tới ~8 mL/giao dịch (67,98 + 26,47 =
+  94,45 L hiển thị vs đồng hồ tổng 94,466 L → 16 mL / 2 giao dịch; 137,06 vs 137,061 → 1 mL / 1 giao dịch). Với
+  nhiều giao dịch nhỏ dồn trong 1 cửa sổ 15 phút ở trạm đông khách, +5 mL/giao dịch có thể bị nhiễu làm tròn thật
+  vượt qua (vd 12 giao dịch × 8 mL = 96 mL > dung sai cũ 30+5×12=90 mL) → bù giả, Telegram giả.
+  **Sửa:** thêm ngưỡng RIÊNG, độc lập với `RECON_TOL_*` (để không bị ảnh hưởng nếu sau này chỉnh dung sai biên
+  bản đối soát vì lý do khác): `RECON_ROUNDING_ML_PER_SALE = 20` mL/giao dịch (`fw_logic.h`) và hàm thuần
+  `withinRoundingBudget(const ReconWindow& w, int32_t diffMl)` (`fw_logic.cpp`) — `|diffMl| <= 20 × w.sales`.
+  Gọi TRƯỚC `commitGapFill()` ở cả 2 nơi (`gapCheckNow()` nhánh "immediate", `closeWindow()` nhánh "boot"
+  `DowntimeGap`) — trong ngưỡng thì chỉ log, KHÔNG gọi `commitGapFill()` (= không tạo giao dịch, do đó cũng
+  không có Telegram, vì alert chỉ bắn khi backend nhận được 1 giao dịch có `gapFill=true`). KHÔNG đụng tới biên
+  bản đối soát (`buildReconJson`/`reconShouldReport`) — vẫn gửi báo cáo bình thường, chỉ chặn riêng quyết định
+  BÙ BẰNG GIAO DỊCH.
+  **Không cộng dồn phần dư qua nhiều cửa sổ:** `withinRoundingBudget()` tính thẳng từ `w.sales`/`diffMl` hiện có
+  của cửa sổ đang xét mỗi lần gọi — không có biến "dư tích luỹ" riêng nào mang từ cửa sổ này sang cửa sổ khác.
+  Khi một cửa sổ đóng (`closeWindow()`), `reconOpen()` luôn mở cửa sổ MỚI với `startTotal = end` (giá trị đồng hồ
+  tổng VỪA đọc được), không phải `startTotal` cũ cộng phần dư bị bỏ qua — nên phần dư làm tròn của cửa sổ trước
+  biến mất cùng cửa sổ đó, không có cách nào tích luỹ. Với `gapCheckNow()` (không đóng/mở cửa sổ), `diffMl` vẫn
+  được `reconcile()` tính lại từ đầu (`total hiện tại - startTotal` trừ `recordedMl` hiện tại) mỗi lần gọi, cũng
+  không có bộ nhớ dư riêng.
+  Test (`fw_logic` — `test_logic.cpp`): `within_rounding_budget_scales_with_sales_count_in_window` (biên đúng
+  `20 × sales`, kể cả `sales=0` → ngưỡng 0, và trị tuyệt đối cho `diffMl` âm).
+  Test tích hợp (`test_integration.cpp`, đúng 3 chuỗi theo yêu cầu):
+  - `replay_real_rounding_noise_94450_vs_94466_no_gap_fill` (16 mL/2 giao dịch) và
+    `replay_real_rounding_noise_13706_vs_137061_no_gap_fill` (1 mL/1 giao dịch) — **lưu ý trung thực:** với đúng
+    2 số liệu nhỏ này, dung sai đối soát CŨ (`reconTolerance`) vốn đã đủ lớn (40 mL và 35 mL) nên `reconcile()`
+    tự ra `Ok`, chưa chạm nhánh `withinRoundingBudget()` mới — 2 test này xác nhận ĐÚNG như đề bài "0 giao dịch
+    bù" nhưng KHÔNG chứng minh ngưỡng mới có tác dụng gì (nó vốn đã không bù kể cả trước khi sửa).
+  - `rounding_noise_breaches_old_recon_tolerance_but_not_new_rounding_budget` — test THÊM để chứng minh ngưỡng
+    mới thật sự cần thiết: lặp lại ĐÚNG tỷ lệ nhiễu 8 mL/giao dịch đo được thật nhưng 12 lần (96 mL) — dung sai
+    đối soát CŨ cho 12 giao dịch chỉ 30+5×12=90 mL < 96 mL → NẾU không có `withinRoundingBudget()`, bản 0.7.0 đã
+    bù giả tại đây. Ngưỡng mới 20×12=240 mL >> 96 mL → không bù, đúng là nhiễu làm tròn. Test khẳng định cả
+    `gapFillTxnCount()==0` lẫn log `withinRoundingBudget` thật sự được in ra (nhánh mới có chạy, không phải tình
+    cờ đi qua nhánh `Ok` cũ).
+  - `replay_capture_20261219_double_sale_with_wiped_first_txn` (bài 3, §14.8/14.10) **không đổi hành vi**: lúc
+    phát hiện giao dịch bị xoá, `w.sales = 0` (chưa giao dịch nào chốt được trong cửa sổ) → ngưỡng mới = 20×0 = 0
+    → `diffMl = 16705 mL > 0` vẫn vượt ngưỡng (0), vẫn bù đúng 16,705 L / 835.250 đ như cũ. Đã rerun, vẫn PASS
+    nguyên 13 check.
+  Toàn bộ `firmware/test/run_tests.sh`: 70 unit test (342 check) + 18×2 integration test (cả 2 mức DE) — TẤT CẢ
+  XANH. Build AVR thật (`arduino-cli compile -b arduino:avr:mega:cpu=atmega2560 --warnings all`): sạch, không
+  warning, 61.296 byte flash (24%), 4.839 byte RAM (59%). `FW_VERSION` → "0.8.0" (`config.h`).
+- **2. Lỗi wiring bean khi khởi động backend — nguyên nhân CHÍNH XÁC.** `mvn spring-boot:run` báo
+  `UnsatisfiedDependencyException` khi dựng bean phụ thuộc `SeenProTransactionProvider`. Gốc rễ: file
+  `SeenProTransactionProvider.class` còn sót trong `target/classes` (dấu thời gian 3/10, qua `stat`), KHÔNG CÓ
+  `.java` nguồn tương ứng nữa (`find -ipath "*SeenProTransactionProvider*"` chỉ thấy `.class`; `git log --all --
+  '**/SeenProTransactionProvider.java'` cho thấy file này bị xoá/đổi tên từ các commit đầu). Nguyên nhân: `mvn
+  compile` KHÔNG XOÁ `.class` của source đã bị xoá/đổi tên khi build tăng dần (incremental) — Spring Boot lúc
+  quét classpath vẫn thấy `.class` cũ đó và cố đăng ký bean cho nó, dẫn tới lỗi phụ thuộc. **KHÔNG liên quan gì
+  tới code gapFill/rounding mới của review này** — artefact cũ từ rất lâu trước, chỉ lộ ra vì lần build này dùng
+  classpath cũ. Sửa: `mvn clean compile` (xoá sạch `target/classes` trước khi biên dịch lại) — xác nhận bằng
+  `find target/classes -iname "SeenProTransactionProvider.class"` trả về rỗng sau lệnh trên. Ứng dụng của NGƯỜI
+  DÙNG (chạy qua IntelliJ, PID riêng, đã chạy ổn định nhiều giờ ở cổng 8080) không hề bị lỗi này — chỉ bản build
+  qua `mvn` trong phiên làm việc này dính classpath cũ.
+- **3. Test đầu-cuối thật: POST 1 giao dịch thường + 1 giao dịch bù → DB + Telegram.**
+  `IngestEndToEndIT.java` (`vn.gasstation.ingest.application`, cùng gói với `IngestService` để dùng được
+  constructor test package-private nhận thẳng `AlertChannel`) — đi qua ĐÚNG lớp HTTP thật bằng
+  `MockMvc.standaloneSetup(new IngestController(service)).addFilter(new IngestRawBodyFilter())
+  .setControllerAdvice(new IngestExceptionHandler())`: không mock `IngestService` (khác `IngestApiTest`, dùng
+  `@WebMvcTest` + mock service), không cần `@SpringBootTest` (repo này cố tình không dùng, tránh nạp toàn bộ
+  context chỉ để test 1 luồng) — Postgres THẬT, schema `it_ingest_e2e` riêng (tạo bằng Flyway, xoá ở
+  `@AfterAll`), giống hệt khuôn mẫu `JdbcDeviceReconciliationStoreIT`. Content-Type dùng đúng
+  `application/json` — ĐÚNG những gì firmware tự đặt ở `buildRequestHeader()` (`fw_logic.cpp`), KHÔNG phải
+  `application/x-www-form-urlencoded` (đó là lỗi của curl mặc định/relay ở §12.9, không phải Content-Type
+  firmware thật sự gửi). Kết quả xác nhận bằng SQL đọc trực tiếp (không qua store, để không tự kiểm chứng vòng
+  tròn): `SELECT count(*) FROM device_transaction WHERE station_code='E2E'` = 2; `... AND gap_fill` = 1;
+  `gap_reason` của dòng bù = "immediate"; `AlertChannel` giả bắt được ĐÚNG 1 tin (chứa "BÙ", mã trạm, lý do) —
+  không có tin nào cho giao dịch thường. Chạy thật: `GAS_IT_DB_URL=jdbc:postgresql://localhost:5432/gas_dev
+  GAS_IT_DB_USER=gas_dev GAS_IT_DB_PASSWORD=gas_dev mvn test -Dtest=IngestEndToEndIT` → PASS.
+  **Sửa lại cho đúng (2026-12-21):** `*IT` không nằm trong bộ 152 test chạy bởi `mvn test` thường — mẫu include
+  mặc định của Surefire (`**/Test*`, `**/*Test`, `**/*Tests`, `**/*TestCase`) KHÔNG khớp hậu tố `*IT` (đó là quy
+  ước dành cho Failsafe/`mvn verify`, repo này không cấu hình riêng); xác nhận bằng cách đếm file
+  `target/surefire-reports/*.txt` sau `mvn clean test` (40 file, KHÔNG có `IngestEndToEndIT.txt`) so với sau
+  `mvn test -Dtest=IngestEndToEndIT` riêng (41 file, có). Đúng NHƯ các `*IT` khác đã có từ trước trong repo này
+  (`JdbcDeviceReconciliationStoreIT`...) — luôn là một nhóm RIÊNG, chạy bằng cách chỉ đích danh `-Dtest=`, không
+  tự động gộp vào con số 152. `mvn clean test` (không chỉ đích danh) vẫn 152/152 xanh sau các thay đổi review
+  v0.8.0.
+
+### 14.16. v0.8.0 — 2 việc bổ sung (2026-12-21)
+
+- **1. `withinRoundingBudget` đổi công thức: `20 × sales` → `20 × (sales + 1)`.** Lý do nêu ra: `sales=0` (gặp
+  `';'` trước khi chốt được giao dịch nào, hoặc cửa sổ "boot" chưa có giao dịch nào) cho ngưỡng CŨ = 0 — về mặt
+  CÔNG THỨC, chỉ cần `diffMl > 0` là đủ để bù (150đ lẻ + Telegram giả), vì ngưỡng không có "ngăn" nào ở đúng lúc
+  sales=0. `fw_logic.h`/`fw_logic.cpp` (`withinRoundingBudget`): `budget = RECON_ROUNDING_ML_PER_SALE × (w.sales
+  + 1)`. `RECON_ROUNDING_ML_PER_SALE` giữ nguyên = 20.
+  **Lưu ý trung thực sau khi viết test:** với hằng số hiện tại, `RECON_TOL_BASE_ML=30` (dung sai đối soát có sẵn,
+  áp dụng ở MỌI `w.sales` kể cả 0) đã lớn HƠN `RECON_ROUNDING_ML_PER_SALE=20` — nên ở `sales=0`, không có giá trị
+  `diffMl` nào vừa đủ lớn để vượt `reconTolerance()` (>30, để `reconcile()` trả `Missing`/`DowntimeGap`) vừa đủ
+  nhỏ để nằm trong ngưỡng bù mới (≤20): `reconTolerance()` LUÔN chặn trước. Tức là với các hằng số hiện tại,
+  phần "+1" KHÔNG đổi hành vi firmware quan sát được hôm nay — nó sửa cho ĐÚNG VỀ CÔNG THỨC (ngưỡng bù không
+  còn ngầm phụ thuộc vào việc `RECON_TOL_BASE_ML` tình cờ lớn hơn `RECON_ROUNDING_ML_PER_SALE`), phòng khi
+  `RECON_TOL_BASE_ML` bị hạ xuống sau này vì lý do khác (chỉnh độ nhạy biên bản đối soát) mà không ai nhớ kiểm
+  tra chéo sang quyết định bù. Test (`test_logic.cpp`): `within_rounding_budget_scales_with_sales_count_plus_one`
+  (biên đúng `20×(sales+1)` ở sales=0/1/2, bài 3 ở mức diffMl thật vẫn vượt ngưỡng dù sales=0). Test tích hợp
+  (`test_integration.cpp`): `wiped_txn_before_any_sale_tiny_rounding_noise_no_gap_fill` và
+  `reboot_with_tiny_rounding_noise_at_zero_sales_no_gap_fill` (sales=0, diff=5 mL → 0 bù — đúng yêu cầu, dù theo
+  lưu ý ở trên là nhờ `reconTolerance()` có sẵn chứ chưa chạm nhánh mới); bài 3
+  (`replay_capture_20261219_double_sale_with_wiped_first_txn`) rerun lại, vẫn bù đúng 16,705 L / 835.250 đ (giữ
+  nguyên 13 check, không đổi). Toàn bộ `firmware/test/run_tests.sh`: 70 unit test (345 check) + 20×2 integration
+  test — XANH. Build AVR: 61.308 B flash (24%), 4.839 B RAM (59%), không warning.
+- **2. Chạy app thật bằng `mvn clean spring-boot:run` + curl thật + SELECT thật trên Postgres dev local.**
+  Không chạy ở cổng 8080 mặc định vì cổng đó đang là tiến trình IntelliJ CỦA NGƯỜI DÙNG (PID 25289, chạy nhiều
+  ngày) — chạy ở cổng 8099 (`-Dspring-boot.run.jvmArguments="-Dserver.port=8099"`, profile `dev`) để không đụng
+  tới tiến trình đó. Đăng ký 1 thiết bị test (`E2EV081`) thẳng vào `device_credential` (hash SHA-256 của apiKey
+  ngẫu nhiên, đúng thuật toán `ApiKeys.hash()`) để có khoá thật dùng cho curl. Sau khi xong, đã dừng tiến trình
+  test (cổng 8099) và xoá sạch dữ liệu test (`device_transaction`/`device_credential` của `E2EV081`) — không để
+  lại rác trên DB dev.
+  - `curl -X POST http://localhost:8099/api/v1/ingest/transaction -H "X-Station-Id: E2EV081" -H "X-Api-Key:
+    <key>" -H "Content-Type: application/json" -d '<JSON giao dịch thường>'` →
+    `{"ok":true,"duplicate":false,"status":"STORED","deviceTxId":"E2EV081-01-500001","notes":[],
+    "quarantineId":null}`.
+  - Cùng lệnh với body giao dịch bù (`"gapFill":true,"gapReason":"immediate","gapMeta":{...}`) →
+    `{"ok":true,"duplicate":false,"status":"STORED","deviceTxId":"E2EV081-01-500002", ...}`.
+  - `SELECT device_tx_id, amount, volume, gap_fill, gap_reason, gap_meta_amount, gap_meta_volume FROM
+    device_transaction WHERE station_code='E2EV081'` → đúng 2 dòng, dòng `500002` có `gap_fill=t`,
+    `gap_reason=immediate`, `gap_meta_amount=835000.00`, `gap_meta_volume=16.700`.
+  - `SELECT count(*) FILTER (WHERE gap_fill), count(*) FROM device_transaction WHERE station_code='E2EV081'` →
+    `gap_fill_count=1, total_count=2`.
+  - Log app thật xác nhận đúng dòng bắn cảnh báo (Telegram tắt mặc định ở máy dev, nhưng đây CHÍNH LÀ code path
+    gọi `AlertChannel` khi bật): `event=device.gap_fill station=E2EV081 txId=E2EV081-01-500002 ... reason=immediate`
+    — chỉ xuất hiện 1 lần, đúng cho giao dịch bù, KHÔNG xuất hiện cho giao dịch thường (`500001`).
+  - **Thêm "clean" vào script build/deploy:** `backend/Dockerfile` — `mvn -q -B -DskipTests package` →
+    `mvn -q -B -DskipTests clean package`. Lưu ý: build Docker multi-stage vốn luôn COPY source vào layer SẠCH
+    mỗi lần (không có `target/classes` cũ sót lại giữa các lần build), nên lỗi stale-class ở §14.15 mục 2 thực
+    ra KHÔNG tái hiện được qua đường Docker/Render — chỉ xảy ra với `mvn compile`/`mvn test` lặp lại nhiều lần
+    trên CÙNG một `target/` cục bộ (đúng như đã root-cause). Thêm `clean` ở đây vẫn đúng theo yêu cầu (phòng xa,
+    chi phí gần như 0 trong Docker build vốn đã chạy trong container mới), không có tác dụng phụ. Cũng cập nhật
+    `README.md` (lệnh chạy dev `mvn spring-boot:run` → `mvn clean spring-boot:run`) vì đó chính là lệnh đã gây
+    lỗi thật trong phiên làm việc này.

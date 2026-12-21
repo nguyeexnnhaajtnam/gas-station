@@ -56,19 +56,29 @@ public class IngestService {
     private final ObjectReader json;
     private final Clock clock;
     private final StationReferenceResolver stations;   // null khi không có nguồn trạm (chỉ nhận UUID)
+    private final ObjectProvider<AlertChannel> alerts;  // null khi test không truyền (coi như không cấu hình kênh)
     private final DeviceTransactionNormalizer normalizer = new DeviceTransactionNormalizer();
 
     @Autowired
     public IngestService(DeviceCredentialStore credentials, DeviceTransactionStore transactions,
                          IngestQuarantineStore quarantine, DeviceReconciliationStore reconciliations,
-                         ObjectMapper mapper, ObjectProvider<StationReferenceResolver> stations) {
-        this(credentials, transactions, quarantine, reconciliations, mapper, Clock.systemUTC(), stations.getIfAvailable());
+                         ObjectMapper mapper, ObjectProvider<StationReferenceResolver> stations,
+                         ObjectProvider<AlertChannel> alerts) {
+        this(credentials, transactions, quarantine, reconciliations, mapper, Clock.systemUTC(),
+            stations.getIfAvailable(), alerts);
     }
 
     IngestService(DeviceCredentialStore credentials, DeviceTransactionStore transactions,
                   IngestQuarantineStore quarantine, DeviceReconciliationStore reconciliations, ObjectMapper mapper,
                   Clock clock, StationReferenceResolver stations) {
+        this(credentials, transactions, quarantine, reconciliations, mapper, clock, stations, null);
+    }
+
+    IngestService(DeviceCredentialStore credentials, DeviceTransactionStore transactions,
+                  IngestQuarantineStore quarantine, DeviceReconciliationStore reconciliations, ObjectMapper mapper,
+                  Clock clock, StationReferenceResolver stations, ObjectProvider<AlertChannel> alerts) {
         this.stations = stations;
+        this.alerts = alerts;
         this.reconciliations = reconciliations;
         this.credentials = credentials;
         this.transactions = transactions;
@@ -106,6 +116,7 @@ public class IngestService {
         if (transactions.insertIfAbsent(tx, noteText, noteText == null ? null : body)) {
             if (noteText == null) log.info("event=ingest.stored station={} txId={}", station, tx.deviceTxId());
             else log.info("event=ingest.stored_normalized station={} txId={} notes=\"{}\"", station, tx.deviceTxId(), noteText);
+            if (tx.gapFill()) alertGapFill(tx);
             return new IngestOutcome(IngestResult.STORED, tx.deviceTxId(), List.copyOf(notes), null);
         }
         transactions.find(tx.deviceTxId())
@@ -299,6 +310,25 @@ public class IngestService {
 
     public List<QuarantinedPayload> quarantined(String stationCode, int limit) {
         return quarantine.list(stationCode, limit);
+    }
+
+    /**
+     * Giao dịch BÙ (CLAUDE.md §14 mục 12/14.13): thiết bị tự suy ra số tiền từ chênh đồng hồ tổng thay vì đọc
+     * được từ màn hình trụ — đáng để người vận hành biết NGAY (không đợi tổng hợp 15 phút như
+     * {@link DeviceAlertMonitor}), vì đây là dấu hiệu lớp 3 (đọc màn hình) vừa bị lỡ một lần, dù tiền không mất.
+     * Gửi thẳng qua {@link AlertChannel} nếu đã cấu hình; lỗi gửi chỉ còn lại ở log (không chặn việc lưu giao dịch).
+     */
+    private void alertGapFill(DeviceTransaction tx) {
+        log.warn("event=device.gap_fill station={} txId={} dispenser={} amount={} volume={} reason={} "
+                + "- tiền đã được bù qua chênh đồng hồ tổng (khong doc duoc man hinh tru)",
+            tx.stationCode(), tx.deviceTxId(), tx.dispenser(), tx.amount(), tx.volume(), tx.gapReason());
+        AlertChannel ch = alerts == null ? null : alerts.getIfAvailable();
+        if (ch == null) return;
+        String text = String.format(Locale.ROOT,
+            "⚠️ Giao dịch BÙ — trạm %s, trụ %s%n%d đ · %s L · lý do: %s%n(đọc màn hình trụ bị lỡ, đã bù qua đồng hồ tổng — không mất tiền)",
+            tx.stationCode(), tx.dispenser(), tx.amount().longValue(), tx.volume().toPlainString(),
+            tx.gapReason() == null ? "?" : tx.gapReason());
+        ch.send(text);
     }
 
     private IngestOutcome quarantine(String station, byte[] body, String reason) {

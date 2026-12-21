@@ -52,6 +52,7 @@ uint32_t rtcNow() { return (uint32_t)(g_rtcBase + g_millis / 1000); }
 // ======================= SD =======================
 static std::string g_sdRoot;
 std::string sdFailWritePrefix;
+bool sdCorruptNextWrite = false;
 void sdMount(const std::string& root) { g_sdRoot = root; }
 std::string sdHostPath(const std::string& cardPath) { return g_sdRoot + cardPath; }
 bool sdWriteFile(const std::string& cardPath, const std::string& content) {
@@ -382,6 +383,7 @@ File File::openNextFile() {
   return f;
 }
 int File::available() { return s_ && !s_->dir && !s_->wf ? (int)(s_->data.size() - s_->pos) : 0; }
+uint32_t File::size() { return s_ && !s_->dir ? (uint32_t)s_->data.size() : 0; }
 int File::read() { return available() > 0 ? (uint8_t)s_->data[s_->pos++] : -1; }
 int File::read(void* buf, size_t n) {
   size_t k = std::min(n, (size_t)available());
@@ -392,7 +394,17 @@ int File::read(void* buf, size_t n) {
 size_t File::write(const uint8_t* buf, size_t n) { return s_ && s_->wf ? fwrite(buf, 1, n, s_->wf) : 0; }
 void File::close() {
   if (!s_) return;
-  if (s_->wf) { fclose(s_->wf); s_->wf = nullptr; }
+  if (s_->wf) {
+    fclose(s_->wf);
+    s_->wf = nullptr;
+    // Mô phỏng sync() thất bại ÂM THẦM: close() (ở cả firmware thật lẫn fake này) không có cách nào báo lỗi
+    // ra ngoài -> ghi đè nội dung khác trên "thẻ" sau khi đã "đóng file thành công" cho code firmware thấy.
+    if (sdCorruptNextWrite) {
+      sdCorruptNextWrite = false;
+      std::ofstream f(sdHostPath(s_->cardPath), std::ios::binary | std::ios::trunc);
+      f << "CORRUPT";
+    }
+  }
   s_->open = false;
 }
 

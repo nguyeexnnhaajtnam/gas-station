@@ -4,7 +4,7 @@ WORKDIR /app
 COPY pom.xml .
 RUN mvn -q -B dependency:go-offline
 COPY src ./src
-RUN mvn -q -B -DskipTests package && cp target/*.jar app.jar
+RUN mvn -q -B -DskipTests clean package && cp target/*.jar app.jar
 
 # Run (tuned for small free instances, e.g. Render free 512 MB)
 FROM eclipse-temurin:25-jre

@@ -582,6 +582,29 @@ TEST(recon_report_policy_snapshot_every_4) {
   CHECK(reconShouldReport(w, miss));      // lệch thì luôn báo
 }
 
+// Ngan = RECON_ROUNDING_ML_PER_SALE x (sales + 1) — CHỨ KHÔNG PHẢI x sales suông: +1 để sales=0 (gap vua phat
+// hien truoc khi chot duoc giao dich nao trong cua so, hoac cua so "boot") vẫn co MOT ngan lam tron co ban, thay
+// vi ngan=0 khien chi vai mL nhieu dong ho (rat co the co ngay ca truoc giao dich dau) cung sinh bu gia + Telegram
+// gia [sua 2026-12-21, review v0.8.0 bo sung].
+TEST(within_rounding_budget_scales_with_sales_count_plus_one) {
+  ReconWindow w{};
+  w.sales = 2;
+  CHECK(withinRoundingBudget(w, 16));    // 67,98 + 26,47 = 94,45 vs tong 94,466 -> lech 16 mL / 2 gd
+  CHECK(withinRoundingBudget(w, 60));    // dung het ngan (20 mL x (2 gd + 1))
+  CHECK(!withinRoundingBudget(w, 61));   // vuot 1 mL la vuot nguong
+  w.sales = 1;
+  CHECK(withinRoundingBudget(w, 1));     // 137,06 vs 137,061 -> lech 1 mL / 1 gd
+  CHECK(withinRoundingBudget(w, 40));    // 20 mL x (1 gd + 1)
+  CHECK(!withinRoundingBudget(w, 41));
+  w.sales = 0;                          // chua gd nao duoc chot trong cua so (vd gap ngay sau ';' hoac boot)
+  CHECK(withinRoundingBudget(w, 0));
+  CHECK(withinRoundingBudget(w, 5));     // nhieu lam tron nho (+5 mL) ngay ca khi sales=0 -> KHONG bu
+  CHECK(withinRoundingBudget(w, 20));    // 20 mL x (0 gd + 1) = dung het ngan
+  CHECK(!withinRoundingBudget(w, 21));
+  CHECK(!withinRoundingBudget(w, 16705));   // bai 3: lech THAT (16,705 L) phai vuot nguong, van bu
+  CHECK(!withinRoundingBudget(w, -21));     // am cung tinh theo tri tuyet doi
+}
+
 TEST(seconds_roundtrip) {
   ClockTime t;
   rtc::fromSecondsSince2000(849731400, t);
@@ -837,9 +860,10 @@ static PumpTxn last18Sample() {
 
 TEST(build_gap_txn_matches_real_capture_example) {
   PumpTxn last18 = last18Sample();
-  CHECK_EQ(derivePrice(last18), 50000u);
+  uint32_t price = derivePrice(last18);
+  CHECK_EQ(price, 50000u);
   PumpTxn gap;
-  CHECK(buildGapTxn(16705, last18, gap));
+  CHECK(buildGapTxn(16705, price, gap));
   CHECK_EQ(gap.volumeRaw, 1671u);     // 16.705 L làm tròn nửa lên ở 2 số lẻ -> 16,71
   CHECK_EQ(gap.decimals, 2u);
   CHECK_EQ(gap.amount, 835250u);      // 16.705 L x 50.000đ = 835.250đ — khớp §14 mục 5e
@@ -849,22 +873,35 @@ TEST(build_gap_txn_matches_real_capture_example) {
 
 TEST(build_gap_txn_rejects_when_no_usable_data) {
   PumpTxn gap;
-  CHECK(!buildGapTxn(0, last18Sample(), gap));         // không thiếu gì -> không bù
-  PumpTxn noVolume{};
-  noVolume.amount = 100000; noVolume.volumeRaw = 0; noVolume.decimals = 2;
-  CHECK(!buildGapTxn(5000, noVolume, gap));            // last18 không có lít -> không suy được giá
+  CHECK(!buildGapTxn(0, 50000, gap));                  // không thiếu gì -> không bù
+  CHECK(!buildGapTxn(5000, 0, gap));                    // không biết giá (không last18 lẫn không giá boot) -> không bù
 }
 
 TEST(build_gap_txn_json_has_metadata_not_separate_txn) {
   PumpTxn last18 = last18Sample();
+  uint32_t price = derivePrice(last18);
   PumpTxn gap;
-  CHECK(buildGapTxn(16705, last18, gap));
+  CHECK(buildGapTxn(16705, price, gap));
   char out[384];
-  size_t n = buildGapTxnJson(out, sizeof out, "ST01", 1, 5, "RON 95-III", derivePrice(last18), gap, last18, nullptr);
+  size_t n = buildGapTxnJson(out, sizeof out, "ST01", 1, 5, "RON 95-III", price, gap, "immediate", &last18, nullptr);
   CHECK_STR(out, "{\"stationId\":\"ST01\",\"dispenser\":\"01\",\"pumpCode\":\"5\",\"deviceTxId\":\"ST01-01-5\","
                  "\"fuelType\":\"RON 95-III\",\"unitPrice\":50000,\"volume\":16.71,\"amount\":835250,"
-                 "\"finishedAt\":null,\"gapFill\":true,"
+                 "\"finishedAt\":null,\"gapFill\":true,\"gapReason\":\"immediate\","
                  "\"gapMeta\":{\"lastActiveAmount\":835000,\"lastActiveVolume\":16.70}}");
+  CHECK_EQ(n, strlen(out));
+}
+
+TEST(build_gap_txn_json_without_metadata_when_boot_has_no_last18) {
+  // Phát hiện lúc khởi động, chưa từng thấy trụ "đang bơm" trong phiên này -> không có last18 để làm metadata,
+  // dùng thẳng giá đọc được lúc boot (CLAUDE.md §14 mục 12).
+  PumpTxn gap;
+  CHECK(buildGapTxn(10000, 50000, gap));   // 10 L x 50.000đ = 500.000đ
+  CHECK_EQ(gap.amount, 500000u);
+  char out[384];
+  size_t n = buildGapTxnJson(out, sizeof out, "ST01", 1, 9, "RON 95-III", 50000, gap, "boot", nullptr, nullptr);
+  CHECK_STR(out, "{\"stationId\":\"ST01\",\"dispenser\":\"01\",\"pumpCode\":\"9\",\"deviceTxId\":\"ST01-01-9\","
+                 "\"fuelType\":\"RON 95-III\",\"unitPrice\":50000,\"volume\":10.00,\"amount\":500000,"
+                 "\"finishedAt\":null,\"gapFill\":true,\"gapReason\":\"boot\"}");
   CHECK_EQ(n, strlen(out));
 }
 

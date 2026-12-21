@@ -3,6 +3,7 @@ package vn.gasstation.ingest.application;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.ObjectProvider;
 import vn.gasstation.ingest.domain.DeviceCredential;
 import vn.gasstation.ingest.domain.DeviceReconciliation;
 import vn.gasstation.ingest.domain.ReconCategory;
@@ -30,6 +31,7 @@ class IngestServiceTest {
     private final Map<String, StationBinding> bindings = new HashMap<>();
     private final Map<String, DeviceReconciliation> recons = new LinkedHashMap<>();
     private final List<String> resolvedRecon = new ArrayList<>();
+    private final List<String> sentAlerts = new ArrayList<>();
     private IngestService service;
     private String key;
 
@@ -71,6 +73,10 @@ class IngestServiceTest {
                 return id == 1;
             }
         };
+        AlertChannel alertChannel = text -> { sentAlerts.add(text); return true; };
+        ObjectProvider<AlertChannel> alertProvider = new ObjectProvider<>() {
+            @Override public AlertChannel getIfAvailable() { return alertChannel; }
+        };
         service = new IngestService(credentialStore, txStore, quarantineStore, reconStore, new ObjectMapper(),
             Clock.fixed(Instant.parse("2026-12-04T13:00:00Z"), ZoneOffset.UTC),
             new StationReferenceResolver() {
@@ -81,7 +87,7 @@ class IngestServiceTest {
                     return new NotFound(12);
                 }
                 public Optional<StationIdentity> derive(String v) { return Optional.of(new StationIdentity("derived-" + v, v, null, false)); }
-            });
+            }, alertProvider);
         key = service.register("ST01", null);
     }
 
@@ -106,6 +112,44 @@ class IngestServiceTest {
         ingest(key, "ST01", body("ST01", "ST01-01-000123", "120000"));
         assertThat(ingest(key, "ST01", body("ST01", "ST01-01-000123", "50000"))).isEqualTo(IngestResult.DUPLICATE);
         assertThat(txs.get("ST01-01-000123").amount()).isEqualByComparingTo("120000");
+    }
+
+    // ---------- Giao dịch BÙ (firmware 0.7.0+, CLAUDE.md §14 mục 12/14.13) ----------
+    private static byte[] gapFillBody(String txId, String amount, String reason) {
+        return ("{\"stationId\":\"ST01\",\"dispenser\":\"01\",\"pumpCode\":\"000124\",\"deviceTxId\":\"" + txId
+            + "\",\"fuelType\":\"DO 0,001S-V\",\"unitPrice\":18600,\"volume\":6.45,\"amount\":" + amount
+            + ",\"gapFill\":true,\"gapReason\":\"" + reason + "\"}").getBytes(StandardCharsets.UTF_8);
+    }
+
+    @Test
+    void gapFillTransactionSendsAlertImmediatelyNotJustDigest() {
+        assertThat(ingest(key, "ST01", gapFillBody("ST01-01-900001", "120000", "immediate"))).isEqualTo(IngestResult.STORED);
+        assertThat(sentAlerts).hasSize(1);
+        assertThat(sentAlerts.get(0)).contains("BÙ", "ST01", "120000", "immediate");
+        assertThat(txs.get("ST01-01-900001").gapFill()).isTrue();
+
+        // Giao dịch THƯỜNG không kích cảnh báo gap-fill.
+        ingest(key, "ST01", body("ST01", "ST01-01-900002", "1"));
+        assertThat(sentAlerts).as("normal sale does not trigger the gap-fill alert").hasSize(1);
+    }
+
+    @Test
+    void gapFillDuplicateDoesNotReAlert() {
+        ingest(key, "ST01", gapFillBody("ST01-01-900001", "120000", "boot"));
+        assertThat(ingest(key, "ST01", gapFillBody("ST01-01-900001", "120000", "boot"))).isEqualTo(IngestResult.DUPLICATE);
+        assertThat(sentAlerts).as("gửi lại cùng txId không báo động lần 2").hasSize(1);
+    }
+
+    @Test
+    void gapFillAndNormalSaleNeverMergeEvenForSamePump() {
+        // Cùng 1 trụ (dispenser=01, pumpCode=000123), 2 seq KHÁC NHAU (txid khác nhau theo thiết kế firmware:
+        // seq dùng chung bộ đếm cho cả 2 loại) -> phải là 2 dòng riêng biệt, không giao dịch nào "biến mất".
+        assertThat(ingest(key, "ST01", body("ST01", "ST01-01-000123", "60000"))).isEqualTo(IngestResult.STORED);
+        assertThat(ingest(key, "ST01", gapFillBody("ST01-01-000124", "80000", "immediate"))).isEqualTo(IngestResult.STORED);
+        assertThat(txs).hasSize(2);
+        assertThat(txs.get("ST01-01-000123").gapFill()).isFalse();
+        assertThat(txs.get("ST01-01-000124").gapFill()).isTrue();
+        assertThat(txs.get("ST01-01-000124").amount()).isEqualByComparingTo("80000");
     }
 
     @Test

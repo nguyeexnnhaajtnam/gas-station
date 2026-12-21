@@ -38,7 +38,10 @@ Requirements: Java 25, Maven 3.9+, Node.js 20+, Docker.
 
 1. Copy `.env.example` to `.env` and set local values. Do not commit it.
 2. Start PostgreSQL: `docker compose up -d postgres`.
-3. Start backend: `cd backend && mvn spring-boot:run`.
+3. Start backend: `cd backend && mvn clean spring-boot:run` (`clean` matters: incremental `mvn compile` does not
+   purge `.class` files for source that was later deleted/renamed, which can leave a stale bean definition in
+   `target/classes` and break startup with an unrelated-looking `UnsatisfiedDependencyException` — see
+   CLAUDE.md §14.15 mục 2).
 4. Install/start frontend: `cd frontend && npm install && npm run dev`.
 
 The development server uses Angular HMR with a polling file watcher. Changes under

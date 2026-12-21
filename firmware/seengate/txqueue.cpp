@@ -41,6 +41,23 @@ bool FileQueue::begin() {
   return true;
 }
 
+// Đọc lại NGUYÊN VĂN file vừa ghi để XÁC NHẬN đã thật sự nằm trên thẻ, không chỉ "đã gọi close()".
+// Lý do cần bước này: SdFile::close() có tự sync() (flush cache ra thẻ) TRƯỚC khi đóng — đã xem mã nguồn thư
+// viện SD (utility/SdFile.cpp: "close(){ if(!sync())return false; ...}") — nhưng File::close() của Arduino SD
+// là `void`, BỎ QUA kết quả sync() đó (không có cách nào qua API public biết sync() thành công hay không). Đọc
+// lại là cách DUY NHẤT (với thư viện này) phát hiện được trường hợp sync() thất bại (rút thẻ/lỗi ghi giữa chừng).
+static bool verifyWritten(const char* path, const char* body, size_t n) {
+  File f = SD.open(path, FILE_READ);
+  if (!f) return false;
+  bool ok = f.size() == n;
+  for (size_t i = 0; ok && i < n; i++) {
+    int c = f.read();
+    if (c < 0 || (char)c != body[i]) ok = false;
+  }
+  f.close();
+  return ok;
+}
+
 bool FileQueue::enqueue(const char* body) {
   char p[24];
   path(tail_, p, sizeof p);
@@ -49,8 +66,9 @@ bool FileQueue::enqueue(const char* body) {
   if (!f) return false;
   size_t n = strlen(body);
   size_t w = f.write((const uint8_t*)body, n);
-  f.close();
+  f.close();   // tự sync() trước khi đóng — xem ghi chú ở verifyWritten()
   if (w != n) { SD.remove(p); return false; }
+  if (!verifyWritten(p, body, n)) { SD.remove(p); return false; }   // sync() có thể đã âm thầm thất bại
   tail_++;
   return true;
 }
@@ -143,7 +161,8 @@ bool savePumpRecord(uint8_t addr, PumpRecord& r) {
   bool ok = false;
   if (f) {
     ok = f.write((const uint8_t*)line, n) == n;
-    f.close();
+    f.close();   // tự sync() trước khi đóng — xem ghi chú ở verifyWritten()
+    if (ok) ok = verifyWritten(p, line, n);   // sync() có thể đã âm thầm thất bại
   }
   // Ghi lỗi -> lùi gen: lần sau ghi lại ĐÚNG ô này, không đè lên ô đang giữ bản mới nhất còn tốt.
   if (!ok) r.gen--;
